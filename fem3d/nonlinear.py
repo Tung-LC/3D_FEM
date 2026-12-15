@@ -143,6 +143,7 @@ class StepResult:
     rot: np.ndarray            # 節點轉角（旋轉向量）(N, 3)
     reactions: np.ndarray      # 全部自由度的反力
     iterations: int
+    contact_forces: list = field(default_factory=list)  # 每個接觸物件：(節點數, 3) 接觸力
 
 
 @dataclass
@@ -157,12 +158,18 @@ class NonlinearResult:
         return lam, R
 
 
-def solve_nonlinear(model, n_steps=20, tol=1e-8, max_iter=25, max_cuts=8, verbose=False):
+def solve_nonlinear(model, n_steps=20, tol=1e-8, max_iter=25, max_cuts=8, verbose=False,
+                    contacts=(), stabilizers=()):
     """幾何非線性求解。
+
+    contacts   ：接觸物件（例如 fem3d.contact.PlaneContact），會隨載重比例 λ 移動。
+    stabilizers：只加在切線矩陣、不產生力的穩定彈簧（例如自由轉軸，見 fem3d.clamp）。
+                 答案由殘差 = 0 決定，所以它們只影響收斂速度，不影響答案。
 
     model 中所有元素群組必須是 FrameGroup（每節點 6 自由度）。
     model.fix(...) 的給定位移、model.add_force(...) 的外力，都從 0 線性增加到給定值，
-    分 n_steps 步。不收斂時該步自動切半重試（最多 max_cuts 次）。
+    分 n_steps 步。不收斂時該步自動切半重試（每步最多 max_cuts 次）；
+    之後收斂順利時步長會逐漸放大回 1/n_steps。
 
     收斂條件（滿足其一）：
         |殘差| ≤ tol × max(|外力|, |反力|, |內力|)
@@ -188,9 +195,20 @@ def solve_nonlinear(model, n_steps=20, tol=1e-8, max_iter=25, max_cuts=8, verbos
     R = np.tile(np.eye(3), (N, 1, 1))
     p_applied = np.zeros(len(p))
 
-    def assemble():
+    def assemble(lam_now):
         rows, cols, vals = [], [], []
         f_int = np.zeros(ndof)
+        for c in contacts:                       # 接觸：當作額外的「內力」（= −接觸力）
+            fc, (rc, cc, vc) = c.force_tangent(x, lam_now, model)
+            f_int += fc
+            rows.append(rc)
+            cols.append(cc)
+            vals.append(vc)
+        for st in stabilizers:                   # 只有勁度、沒有力
+            rc, cc, vc = st.tangent(x, R, model)
+            rows.append(rc)
+            cols.append(cc)
+            vals.append(vc)
         for ce in elems:
             for e, conn in enumerate(ce.conn):
                 fe, Ke = ce.force_tangent(e, x[conn], R[conn])
@@ -211,7 +229,8 @@ def solve_nonlinear(model, n_steps=20, tol=1e-8, max_iter=25, max_cuts=8, verbos
 
     result = NonlinearResult()
     du_floor = 1e-10 * max(np.ptp(X0, axis=0).max(), 1e-12)
-    lam, dlam = 0.0, 1.0 / n_steps
+    dlam_max = 1.0 / n_steps
+    lam, dlam = 0.0, dlam_max
     cuts = 0
     while lam < 1.0 - 1e-12:
         dlam = min(dlam, 1.0 - lam)
@@ -222,7 +241,7 @@ def solve_nonlinear(model, n_steps=20, tol=1e-8, max_iter=25, max_cuts=8, verbos
         F_ext = lam_new * F_total
         converged = False
         for it in range(1, max_iter + 1):
-            f_int, K = assemble()
+            f_int, K = assemble(lam_new)
             r = F_ext - f_int
             ref = max(np.linalg.norm(F_ext), np.linalg.norm(f_int[p]), np.linalg.norm(f_int), 1e-12)
             if it > 1 and (np.linalg.norm(r[f_dofs]) <= tol * ref or last_du <= du_floor):
@@ -254,10 +273,14 @@ def solve_nonlinear(model, n_steps=20, tol=1e-8, max_iter=25, max_cuts=8, verbos
             continue
 
         lam = lam_new
+        if cuts == 0:
+            dlam = min(2 * dlam, dlam_max)       # 順利收斂 → 步長放大回原本大小
+        cuts = 0
         reactions = np.zeros(ndof)
         reactions[p] = (f_int - F_ext)[p]
         rotvec = log_so3(R)
-        result.steps.append(StepResult(lam, x - X0, rotvec, reactions, it))
+        cf = [c.forces(x, lam) for c in contacts]
+        result.steps.append(StepResult(lam, x - X0, rotvec, reactions, it, cf))
         if verbose:
             print(f"  λ = {lam:.4f}，疊代 {it} 次")
 
@@ -265,4 +288,5 @@ def solve_nonlinear(model, n_steps=20, tol=1e-8, max_iter=25, max_cuts=8, verbos
     model.u = np.hstack([last.u, last.rot]).ravel()
     model.reactions = last.reactions
     model.nl_state = (x, R, elems)
+    result.x, result.R = x, R
     return result
