@@ -14,7 +14,8 @@
     C. 頭帶 + frame，整條黏死（滑塊也不能滑 → 上限）
     D. 頭帶 + frame，frame 只固定一端（右端），左端也改成滑塊
 
-執行：python examples/05_headband_frame_sliding.py
+執行：python examples/05_headband_frame_sliding.py [axial_factor]
+      axial_factor：frame 等效軸向勁度 / 實心斷面（預設 1.0）
 """
 import numpy as np
 
@@ -31,6 +32,10 @@ E_frame, nu_frame, b_frame, h_frame = 2500.0, 0.38, 15.0, 3.0
 c = 4.0                                             # frame 在頭帶內側的距離
 cover = 0.8                                         # frame 涵蓋頭帶弧長的比例
 k_slide = 1e6                                       # 滑塊罰函數勁度 (N/mm)
+# 蛇籠是鏤空的蛇形結構，設計上就是要容易伸長：等效軸向勁度 = axial_factor × E·b·h
+# （1.0 = 實心塑膠條；實際值應由單元格的 3D 實體分析求得）
+import sys
+axial_factor = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
 
 # ---------------- 幾何 ----------------
 band_pts = arc_centerline(95.0, n=n, a=75.0)        # 半橢圓（x 半寬 75、高 95）
@@ -57,7 +62,9 @@ def build(case):
         fnodes = n + np.arange(nf)
         sf = rectangle(b_frame, h_frame)
         fconn = np.column_stack([fnodes[:-1], fnodes[1:]])
-        m.add_group(FrameGroup.from_section(fconn, E_frame, shear_modulus(E_frame, nu_frame), sf))
+        fg = FrameGroup.from_section(fconn, E_frame, shear_modulus(E_frame, nu_frame), sf)
+        fg.EA *= axial_factor
+        m.add_group(fg)
         # 兩端固定：剛性連桿（頭帶節點 ↔ frame 節點）
         ends = [nf - 1] if case == "one_end" else [0, nf - 1]
         tie = [(fidx[i], fnodes[i]) for i in ends]
@@ -73,7 +80,7 @@ def build(case):
     return m, constraints
 
 
-print(f"每側撐開 {spread_each} mm（大變形）")
+print(f"每側撐開 {spread_each} mm（大變形），frame 等效軸向勁度 = {axial_factor:g} × 實心")
 F = {}
 for case, label in [("band", "A. 只有頭帶"), ("sliding", "B. 頭帶 + frame（滑塊）"),
                     ("glued", "C. 頭帶 + frame（黏死）"),
