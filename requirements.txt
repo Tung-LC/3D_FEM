@@ -4,3 +4,4 @@ matplotlib
 meshio
 gmsh      # 只有從 CAD/STEP 建網格時需要
 pytest
+openpyxl  # 只有範例 4 讀 Excel 時需要

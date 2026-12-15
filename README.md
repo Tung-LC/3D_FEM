@@ -19,19 +19,24 @@
 | 梁模型，80 元素 | 2.2386 | 0.02% |
 | Tet10 實體，7.4 萬自由度 | 2.2534 | 0.68% |
 
+大變形（範例 3，塑膠頭戴每側撐開 25 mm）：線性低估夾持力約 22%，Excel 的「100 步更新座標」做法低估約 9.5%（切到 1000 步仍是 9.3%），Newton-Raphson 與步數無關。
+
 ## 快速開始
 
 ```bash
 pip install -r requirements.txt
-pytest                                         # 19 個驗證測試
+pytest                                         # 26 個驗證測試
 python examples/01_headband_beam.py            # 梁模型（讀 examples/data/headband_centerline.csv）
 python examples/02_headband_solid_vs_beam.py   # 解析解 vs 梁 vs Tet10 實體
+python examples/03_headband_large_deformation.py   # 大變形：線性 vs Excel 做法 vs Newton
+python examples/04_compare_with_excel.py 檔案.xlsm  # 讀夾持力 Excel 模型並比較
 ```
 
 輸出在 `examples/output/`（`.png` 圖檔、`.vtu` 可用 ParaView 開啟）。
 
 ## 文件
 
+- [docs/大變形與接觸.md](docs/大變形與接觸.md)：大變形做法、與 Excel 的比較、接觸規劃
 - [docs/頭戴建模建議.md](docs/頭戴建模建議.md)：選哪種元素、如何從 CAD 簡化、邊界條件、目前限制
 - [docs/程式邏輯說明.md](docs/程式邏輯說明.md)：每個模組在做什麼、和 MATLAB 版的對照、驗證項目
 - [docs/3D擴展規劃.md](docs/3D擴展規劃.md)：最初的 2D → 3D 規劃與原始程式問題清單
@@ -45,6 +50,8 @@ fem3d/
     truss3d.py       3D 桁架
     frame3d.py       3D 構架（梁）← 頭戴梁模型
     solid.py         Tet4 / Tet10 / Hex8 ← 頭戴實體模型
+  nonlinear.py       大變形：共旋轉梁 + Newton-Raphson
+  rotations.py       3D 旋轉矩陣工具
   materials.py       3D 彈性矩陣、von Mises
   sections.py        矩形斷面性質
   headband.py        中心線 → 梁模型、耳罩撐開邊界條件、解析解
