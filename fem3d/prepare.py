@@ -153,6 +153,8 @@ def main(argv=None):
     ap.add_argument("--out", default=".")
     ap.add_argument("--name", default="headband")
     a = ap.parse_args(argv)
+    if a.mesh is None and (a.sections is None or a.compliance is None):
+        ap.error("請給網格/STEP，或同時給 --sections 與 --compliance")
     load = {"target_opening": a.target_opening} if a.target_opening else {"spread": a.spread or 20.0}
     prepare(a.E, a.nu, a.hinge, a.rigid_from, mesh=a.mesh, sections=a.sections,
             compliance=a.compliance, out=a.out, name=a.name, part=a.part, up=a.up,
