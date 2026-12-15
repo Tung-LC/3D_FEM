@@ -31,12 +31,14 @@ python examples/02_headband_solid_vs_beam.py   # 解析解 vs 梁 vs Tet10 實�
 python examples/03_headband_large_deformation.py   # 大變形：線性 vs Excel 做法 vs Newton
 python examples/04_compare_with_excel.py 檔案.xlsm  # 讀夾持力 Excel 模型並比較
 python examples/05_headband_frame_sliding.py  # 頭帶 + 蛇籠（frame）滑塊滑動
+python examples/06_u_section_calibration.py   # ㄇ 斷面：3D 實體校正梁的等效 EI
 ```
 
 輸出在 `examples/output/`（`.png` 圖檔、`.vtu` 可用 ParaView 開啟）。
 
 ## 文件
 
+- [docs/ㄇ斷面等效校正.md](docs/ㄇ斷面等效校正.md)：ㄇ 斷面翼板捲曲、用 3D 實體校正等效 EI
 - [docs/大變形與接觸.md](docs/大變形與接觸.md)：大變形做法、與 Excel 的比較、接觸規劃
 - [docs/頭戴建模建議.md](docs/頭戴建模建議.md)：選哪種元素、如何從 CAD 簡化、邊界條件、目前限制
 - [docs/程式邏輯說明.md](docs/程式邏輯說明.md)：每個模組在做什麼、和 MATLAB 版的對照、驗證項目

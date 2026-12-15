@@ -48,6 +48,8 @@ def _mesh(size, order):
     gmsh.option.setNumber("Mesh.MeshSizeMin", size * 0.3)
     gmsh.model.mesh.generate(3)
     if order == 2:
+        # 邊中點放在直線上（不貼到彎曲的 CAD 曲面），保證薄壁處不會產生 Jacobian ≤ 0 的元素
+        gmsh.option.setNumber("Mesh.SecondOrderLinear", 1)
         gmsh.model.mesh.setOrder(2)
     return _extract(order)
 
@@ -90,6 +92,40 @@ def headband_solid(R, b, h, size, order=2, half=True, verbose=False):
         x0 = 0.0 if half else -(R + h)
         box = occ.addBox(x0, -b, 0, (R + h) - x0, 2 * b, R + h)
         occ.intersect(ring, [(3, box)])
+        occ.synchronize()
+        return _mesh(size, order)
+    finally:
+        gmsh.finalize()
+
+
+def swept_section_solid(section, leg, size, order=2, half=True, verbose=False):
+    """用斷面輪廓重建頭戴實體（RD 的 CAD 有破面時使用）。
+
+    幾何：斷面在頭頂（X = 0 平面），繞 Y 軸（前後方向）旋轉 90° 形成四分之一圓弧，
+          弧的末端再往下直線延伸 leg（直腳）。half=False 時做左右兩邊。
+    section : (n, 2) 斷面多邊形 [(w, r), ...]，w 為寬度（Y），r 為到弧心的半徑
+    座標：X 左右、Y 前後、Z 上下；弧心在原點，腳底在 Z = −leg。
+    """
+    import gmsh
+
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", int(verbose))
+        gmsh.model.add("swept")
+        occ = gmsh.model.occ
+        vols = []
+        for sign in ([1] if half else [1, -1]):
+            pts = [occ.addPoint(0, w, r) for w, r in section]
+            lines = [occ.addLine(pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))]
+            face = occ.addPlaneSurface([occ.addCurveLoop(lines)])
+            out = occ.revolve([(2, face)], 0, 0, 0, 0, sign, 0, np.pi / 2)
+            end = [t for t in out if t[0] == 2][0]
+            vols.append([t for t in out if t[0] == 3][0])
+            if leg > 0:
+                out2 = occ.extrude([end], 0, 0, -leg)
+                vols.append([t for t in out2 if t[0] == 3][0])
+        if len(vols) > 1:
+            occ.fuse(vols[:1], vols[1:])
         occ.synchronize()
         return _mesh(size, order)
     finally:
