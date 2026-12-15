@@ -76,7 +76,7 @@ def _compact(X_all, conn):
     return X_all[used], remap[conn]
 
 
-def load_tet_mesh(path, part=None, up="y", size=None):
+def load_tet_mesh(path, part=None, up="y", size=None, x0=0.0):
     """讀網格 → (X (n,3), conn (ne,10))，只保留四面體。
 
     path : .k/.key/.dyn（LS-DYNA）、.stp/.step（gmsh 自動劃 Tet10，全模型會切成 x ≥ 0 的半邊）、
@@ -85,6 +85,7 @@ def load_tet_mesh(path, part=None, up="y", size=None):
     size : STEP 的網格尺寸（mm，建議 ≤ 最薄處厚度）
     up   : 原始座標中「上」的軸。本程式用 X = 左右、Y = 上、Z = 前後；
            up = "z" 時轉換 (x, y, z) → (x, z, −y)（右手座標不變）
+    x0   : 原始座標中對稱面的 x（先平移 −x0，讓對稱面在 x = 0）
     """
     path = Path(path)
     if path.suffix.lower() in (".stp", ".step"):
@@ -92,7 +93,7 @@ def load_tet_mesh(path, part=None, up="y", size=None):
 
         if size is None:
             raise ValueError("STEP 需要指定網格尺寸 size")
-        X, conn, _ = mesh_step(path, size, order=2, half=True)
+        X, conn, _ = mesh_step(path, size, order=2, half=True, x0=x0)
         X, conn = np.asarray(X, float), np.asarray(conn, int)
         if up == "z":
             X = np.column_stack([X[:, 0], X[:, 2], -X[:, 1]])
@@ -132,6 +133,7 @@ def load_tet_mesh(path, part=None, up="y", size=None):
         X4, c4 = _compact(X_all, np.asarray(t4, int))
         X, conn = tet4_to_tet10(X4, c4)
         X, conn = np.asarray(X, float), np.asarray(conn, int)
+    X = X - [x0, 0.0, 0.0]
     if up == "z":
         X = np.column_stack([X[:, 0], X[:, 2], -X[:, 1]])
     elif up != "y":

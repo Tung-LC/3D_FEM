@@ -152,6 +152,7 @@ class QuickResult:
     frame_stress: np.ndarray    # Frame 最大正向應力（無 Frame 為 nan）
     frame_axial: np.ndarray     # Frame 頭頂軸力（拉為正）
     shapes: list = field(default_factory=list)   # 每步 (頭戴座標, Frame 座標, 剛性臂座標)
+    band_rot: list = field(default_factory=list)  # 每步頭戴各節點繞 Z 的轉角 [rad]（畫變形實體用）
 
     @property
     def force_gf(self):
@@ -287,6 +288,7 @@ class QuickClamp:
         sb, sf, nf_ = [0.0], [0.0 if self.frame is not None else np.nan], \
             [0.0 if self.frame is not None else np.nan]
         shapes = [self._shape(X0, info)]
+        rots = [np.zeros(info["nb"])]
         for st in res.steps:
             x = X0 + st.u
             R = exp_so3(st.rot)
@@ -300,10 +302,11 @@ class QuickClamp:
             sf.append(s)
             nf_.append(N0)
             shapes.append(self._shape(x, info))
+            rots.append(st.rot[:info["nb"], 2].copy())
         sp = np.array(out["spread"])
         return QuickResult(sp, 2 * (self.hinge[0] + sp), np.array(out["force"]),
                            np.array(out["dy"]), np.array(out["rot"]), np.array(sb),
-                           np.array(sf), np.array(nf_), shapes)
+                           np.array(sf), np.array(nf_), shapes, rots)
 
     def _shape(self, x, info):
         band = x[:info["nb"]]

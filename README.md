@@ -31,6 +31,8 @@ python -m fem3d.prepare 頭戴.stp --mesh-size 1.5 --E 1500 --nu 0.4 \
 python -m fem3d.quick case/headband.toml
 ```
 
+視窗版：雙擊 `start_gui.bat`（或 `build_exe.bat` 打包成 exe 給沒有 Python 的同事），說明見 [GUI_README.txt](GUI_README.txt)。
+
 非平面（ㄇ）頭戴與 LS-DYNA 比較：梁理論誤差 +75%～+200%，校正後 −8%～+7%（Frame 不計入）。
 
 說明見 [docs/快速夾持力流程.md](docs/快速夾持力流程.md)。
@@ -83,6 +85,9 @@ fem3d/
   meshfile.py        讀網格（LS-DYNA .k、STEP、meshio）→ Tet10
   mesh_section.py    網格 → 中心線與各站斷面性質
   calibrate.py       實體柔度、C 的校正
+  cadframe.py        CAD 座標 ↔ 模型座標（自動判斷上方向、對稱面）
+  surface.py         外表面、變形後的實體、STL
+clamp_gui.py         視窗介面（start_gui.bat、build_exe.bat、GUI_README.txt）
   mesh.py            長方體網格（驗證用）
   post.py            畫圖、輸出 .vtu
 examples/            範例

@@ -59,7 +59,7 @@ def tessellate_step(path, size=3.0):
     """STEP → 表面三角網格 (xyz (n,3), tri (m,3))。有破面也可以。需要 gmsh。"""
     import gmsh
 
-    gmsh.initialize()
+    gmsh.initialize(interruptible=False)   # 可在背景執行緒呼叫（介面）
     try:
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.occ.importShapes(str(path))
