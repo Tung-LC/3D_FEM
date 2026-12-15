@@ -54,11 +54,12 @@ def _mesh(size, order):
     return _extract(order)
 
 
-def mesh_step(path, size, order=2, verbose=False):
+def mesh_step(path, size, order=2, verbose=False, half=False):
     """讀取 STEP 檔並產生四面體網格。
 
     size  : 目標網格尺寸（和 CAD 同單位，建議 ≤ 厚度的一半）
     order : 1 = Tet4，2 = Tet10（建議）
+    half  : True 時只保留 x ≥ 0 的部分（用一個大盒子做布林交集），對稱面在 x = 0
     """
     import gmsh
 
@@ -66,8 +67,18 @@ def mesh_step(path, size, order=2, verbose=False):
     try:
         gmsh.option.setNumber("General.Terminal", int(verbose))
         gmsh.model.add("cad")
-        gmsh.model.occ.importShapes(str(path))
-        gmsh.model.occ.synchronize()
+        occ = gmsh.model.occ
+        vols = occ.importShapes(str(path))
+        vols = [v for v in vols if v[0] == 3]
+        if not vols:
+            raise ValueError("STEP 檔中沒有實體（只有曲面？）。請先修補成實體，例如用 FreeCAD")
+        occ.synchronize()
+        if half:
+            x0, y0, z0, x1, y1, z1 = gmsh.model.getBoundingBox(-1, -1)
+            if x0 < -1e-6:
+                box = occ.addBox(0, y0 - 1, z0 - 1, x1 + 1, y1 - y0 + 2, z1 - z0 + 2)
+                occ.intersect(vols, [(3, box)])
+                occ.synchronize()
         return _mesh(size, order)
     finally:
         gmsh.finalize()

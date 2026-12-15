@@ -24,8 +24,14 @@
 ## 快速夾持力分析（給 RD）
 
 ```bash
-python -m fem3d.quick examples/quick/example.toml   # 輸入檔 + 中心線 CSV → 夾持力曲線、變形圖、應力
+# 步驟 1（每個設計一次）：頭戴 STEP / 網格 / Creo 斷面 → 校正 ㄇ 斷面捲曲常數 C → 輸入檔
+python -m fem3d.prepare 頭戴.stp --mesh-size 1.5 --E 1500 --nu 0.4 \
+    --hinge 45 95 --rigid-from 82.6 162.4 --target-opening 150 --out case/
+# 步驟 2（日常，幾秒）：輸入檔 + 中心線 CSV → 夾持力曲線、變形圖、應力
+python -m fem3d.quick case/headband.toml
 ```
+
+非平面（ㄇ）頭戴與 LS-DYNA 比較：梁理論誤差 +75%～+200%，校正後 −8%～+7%（Frame 不計入）。
 
 說明見 [docs/快速夾持力流程.md](docs/快速夾持力流程.md)。
 
@@ -71,6 +77,12 @@ fem3d/
   sections.py        矩形斷面性質
   headband.py        中心線 → 梁模型、耳罩撐開邊界條件、解析解
   gmsh_io.py         STEP → 四面體網格
+  quick.py           快速夾持力（步驟 2）：中心線梁 + 剛性臂 + 轉軸
+  curling.py         ㄇ、工 斷面 φ(κ) = 1/(1 + Cκ²)
+  prepare.py         步驟 1：斷面 + 實體校正 C → 輸入檔
+  meshfile.py        讀網格（LS-DYNA .k、STEP、meshio）→ Tet10
+  mesh_section.py    網格 → 中心線與各站斷面性質
+  calibrate.py       實體柔度、C 的校正
   mesh.py            長方體網格（驗證用）
   post.py            畫圖、輸出 .vtu
 examples/            範例
@@ -79,4 +91,4 @@ legacy_2d/           原始 2D MATLAB 程式（Big5 已轉 UTF-8）
 docs/                文件
 ```
 
-單位：mm、N、MPa。座標：x 左右、y 前後、z 上下。
+單位：mm、N、MPa。座標：基礎範例為 x 左右、y 前後、z 上下；快速夾持力流程為 X 左右、Y 上、Z 前後。

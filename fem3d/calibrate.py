@@ -150,3 +150,79 @@ def curl_C_from_solid(section, leg, E=2500.0, nu=0.38, size=2.0, verbose=False):
 
     F0 = force(0.0)
     return fit_curl_C(force, F_solid), F_solid, F0
+
+
+# =============================================================================
+# 實際網格的校正（半模型，x ≥ 0，對稱面 x = 0）
+# =============================================================================
+def clamp_compliance_solid(X, conn, E, nu, rigid, hinge, top_point, verbose=False):
+    """線性 Tet10：轉軸處「只有水平力」時的柔度 δx/Fx（mm/N）。
+
+    邊界條件（和 fem3d.quick 的梁模型相同）：
+        對稱面 x = 0 的節點：ux = 0；最靠近 top_point 的對稱面節點：uy = 0（排除上下平移）
+        剛體區節點 rigid：給定三種剛體運動（uz = 0）
+            1. X 平移 1   2. Y 平移 1   3. 繞轉軸（Z 方向軸、通過 hinge）轉 1 rad 的小轉動
+    三種運動的反力合成 3×3 勁度 K（廣義力 = Fx、Fy、對轉軸的彎矩）。
+    轉軸可以自由上下滑、自由轉 → 只有 Fx：柔度 = (K⁻¹)[0, 0]。
+    回傳 (柔度, K)。
+    """
+    import scipy.sparse.linalg as spla
+
+    t0 = time.time()
+    m = Model(X, 3)
+    m.add_group(SolidGroup(conn, "tet10", E, nu))
+    sym = np.where(np.abs(X[:, 0]) < 1e-6 * max(np.ptp(X, axis=0).max(), 1.0))[0]
+    if len(sym) == 0:
+        raise ValueError("網格沒有 x = 0 的對稱面節點：請用半模型（x ≥ 0），對稱面在 x = 0")
+    top = sym[np.argmin(np.linalg.norm(X[sym] - np.asarray(top_point, float), axis=1))]
+    rigid = np.asarray(rigid, int)
+    K = m.assemble().tocsr()
+    pd = np.unique(np.r_[3 * sym, 3 * top + 1, (3 * rigid[:, None] + np.arange(3)).ravel()])
+    fr = np.setdiff1d(np.arange(m.n_dof), pd)
+    lu = spla.splu(K[fr][:, fr].tocsc())
+    ix, iy = 3 * rigid, 3 * rigid + 1
+    dx, dy = X[rigid, 0] - hinge[0], X[rigid, 1] - hinge[1]
+    Kg = np.empty((3, 3))
+    for case in range(3):
+        u = np.zeros(m.n_dof)
+        if case < 2:
+            u[3 * rigid + case] = 1.0
+        else:
+            u[ix], u[iy] = -dy, dx
+        u[fr] = lu.solve(-(K[fr][:, pd] @ u[pd]))
+        r = K @ u
+        Kg[case] = [r[ix].sum(), r[iy].sum(), (dx * r[iy] - dy * r[ix]).sum()]
+    if verbose:
+        print(f"  實體：{len(X)} 節點、{len(conn)} Tet10、剛體區 {len(rigid)} 節點，{time.time() - t0:.0f} s")
+    return np.linalg.inv(Kg)[0, 0], Kg
+
+
+def curl_C_for_clamp(make_clamp, compliance):
+    """找 C 使 QuickClamp 的線性柔度 = 實體柔度。make_clamp(C) 回傳 QuickClamp。
+
+    回傳 (C, 固定 φ)。固定 φ 只供參考（大變形時會低估，見 fem3d.curling）。
+    """
+    from scipy.optimize import brentq
+
+    d = 0.01
+    target = d / compliance
+    C = fit_curl_C(lambda C: make_clamp(C).run(d, n_steps=1).force[-1], target)
+
+    def force_const(p):
+        q = make_clamp(0.0)
+        q.band.EI_factor = p
+        return q.run(d, n_steps=1).force[-1] - target
+
+    phi_const = float("nan")                         # 只供參考，找不到就略過
+    try:
+        if force_const(1.0) <= 0:
+            return C, 1.0
+        hi, lo = 1.0, 0.5                            # 從 1 往下減半找下界（太軟會不收斂）
+        while force_const(lo) > 0:
+            hi, lo = lo, lo / 2
+            if lo < 0.01:
+                return C, phi_const
+        phi_const = brentq(force_const, lo, hi, xtol=1e-4)
+    except (ValueError, RuntimeError):
+        pass
+    return C, phi_const
