@@ -21,11 +21,19 @@
 
 大變形（範例 3，塑膠頭戴每側撐開 25 mm）：線性低估夾持力約 22%，Excel 的「100 步更新座標」做法低估約 9.5%（切到 1000 步仍是 9.3%），Newton-Raphson 與步數無關。
 
+## 快速夾持力分析（給 RD）
+
+```bash
+python -m fem3d.quick examples/quick/example.toml   # 輸入檔 + 中心線 CSV → 夾持力曲線、變形圖、應力
+```
+
+說明見 [docs/快速夾持力流程.md](docs/快速夾持力流程.md)。
+
 ## 快速開始
 
 ```bash
 pip install -r requirements.txt
-pytest                                         # 28 個驗證測試
+pytest                                         # 驗證測試
 python examples/01_headband_beam.py            # 梁模型（讀 examples/data/headband_centerline.csv）
 python examples/02_headband_solid_vs_beam.py   # 解析解 vs 梁 vs Tet10 實體
 python examples/03_headband_large_deformation.py   # 大變形：線性 vs Excel 做法 vs Newton
@@ -38,6 +46,7 @@ python examples/06_u_section_calibration.py   # ㄇ 斷面：3D 實體校正梁�
 
 ## 文件
 
+- [docs/快速夾持力流程.md](docs/快速夾持力流程.md)：給 RD 的快速流程：模型、輸入格式、LS-DYNA 驗證、限制
 - [docs/ㄇ斷面等效校正.md](docs/ㄇ斷面等效校正.md)：ㄇ 斷面翼板捲曲、用 3D 實體校正等效 EI
 - [docs/大變形與接觸.md](docs/大變形與接觸.md)：大變形做法、與 Excel 的比較、接觸規劃
 - [docs/頭戴建模建議.md](docs/頭戴建模建議.md)：選哪種元素、如何從 CAD 簡化、邊界條件、目前限制

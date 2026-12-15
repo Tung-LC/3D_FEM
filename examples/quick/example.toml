@@ -1,0 +1,28 @@
+# 快速夾持力分析：輸入檔範例（單位 mm、N、MPa）
+# 執行：python -m fem3d.quick examples/quick/example.toml
+# 座標：X = 左右（撐開方向），Y = 上下，Z = 前後。只輸入右半邊（頭頂 x = 0 → 末端）。
+# 這是參數化的示範幾何（ㄇ 斷面，同範例 6），不是實際產品。
+
+[headband]
+centerline = "headband.csv"   # 欄位 x, y[, z] + 斷面：(b, h) 矩形，或 (A, I_bend[, I_lat, J, c])
+E = 1500.0
+nu = 0.4
+yield = 60.0                  # 降伏強度：只用來警告
+EI_factor = 0.72              # ㄇ 斷面校正 φ（fem3d.calibrate；矩形斷面填 1）
+rigid_from = [82.6, 162.4]    # 這一點（取最近節點）以後視為剛體：滑塊 / 鎖螺絲區。省略 = 頭戴末端
+
+[hinge]
+point = [45.0, 95.0]          # 耳罩轉軸（傾角轉軸，軸向 = 前後 Z）
+
+# [frame]                     # 蛇籠 Frame（可省略）。末端以剛性連桿綁在頭戴最近節點
+# centerline = "frame.csv"
+# E = 1060.0
+# nu = 0.43
+# yield = 28.4
+# EA_factor = 0.2             # 蛇形彈簧段的等效係數：需另外校正
+# EI_factor = 0.01
+# tie_to = [70.0, 200.0]      # 綁在哪個頭戴節點附近（省略 = Frame 末端最近的頭戴節點）
+
+[load]
+target_opening = 160.0        # 左右轉軸的目標距離（≈ 頭寬）；或改用 spread = 每側在轉軸處的撐開量
+steps = 20
