@@ -184,7 +184,7 @@ def solve_nonlinear(model, n_steps=20, tol=1e-8, max_iter=25, max_cuts=8, verbos
 
     X0 = model.nodes
     N, ndof = model.n_nodes, model.n_dof
-    elems = [CorotFrame(g, X0) for g in model.groups]
+    elems = [getattr(g, "corot_class", CorotFrame)(g, X0) for g in model.groups]   # 群組可指定元素類別
 
     p = np.array(sorted(model._prescribed), dtype=int)
     p_target = np.array([model._prescribed[i] for i in p])

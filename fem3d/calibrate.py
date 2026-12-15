@@ -97,3 +97,56 @@ def bending_factor(section, leg, E=2500.0, nu=0.38, size=2.0, spread=1.0, verbos
     F_beam = m.reaction_sum(right, 0)
     F_solid, _, _ = solid_spread(section, leg, E, nu, size, spread, verbose)
     return F_solid / F_beam, F_solid, F_beam
+
+
+# =============================================================================
+# φ 隨曲率變化：φ(κ) = 1/(1 + C κ²)（fem3d.curling）。只需校正一個常數 C。
+# =============================================================================
+def fit_curl_C(force_of_C, target, C_max=1e7):
+    """找 C 使 force_of_C(C) = target。force_of_C 隨 C 單調遞減（C 越大斷面越軟）。
+
+    force_of_C : 函式，給 C 回傳梁模型的「線性」夾持力（例如 QuickClamp 撐開 0.01 mm）
+    target     : 同一條件下 3D 實體的夾持力
+    以 log C 做二分法；C = 0 時的梁力必須大於 target（梁理論本來就偏硬）。
+    """
+    from scipy.optimize import brentq
+
+    f0 = force_of_C(0.0)
+    if f0 <= target:
+        raise ValueError(f"梁模型（C = 0）的力 {f0:.4g} 已小於實體 {target:.4g}，不需要斷面折減")
+    lo, hi = -2.0, 0.0
+    while force_of_C(10.0**hi) > target:       # 往上找到夠軟的 C（φ 太小時非線性求解會失敗，所以逐步找）
+        lo, hi = hi, hi + 1.0
+        if 10.0**hi > C_max:
+            raise ValueError("找不到符合的 C（斷面折減過大）")
+    return 10.0 ** brentq(lambda lc: force_of_C(10.0**lc) - target, lo, hi, xtol=1e-5)
+
+
+def half_band_line(section, leg, E, nu, n_arc=60, n_leg=8, **kw):
+    """arc_with_legs 的右半邊（頭頂 → 腳底），轉成 quick 用的座標（X 左右、Y 上下）。"""
+    from .quick import BeamLine
+
+    p = polygon_properties(section)
+    full = arc_with_legs(p["cr"], leg, 2 * n_arc, n_leg)
+    half = full[len(full) // 2:]
+    P = np.column_stack([half[:, 0], half[:, 2], 0 * half[:, 0]])
+    c = np.abs(np.asarray(section)[:, 1] - p["cr"]).max()
+    return BeamLine.from_arrays(P, E, nu, A=p["A"], I_bend=p["I_bend"], I_lat=p["I_lat"], c=c, **kw)
+
+
+def curl_C_from_solid(section, leg, E=2500.0, nu=0.38, size=2.0, verbose=False):
+    """參數化斷面：Tet10 實體（腳底撐開 1 mm、轉動與上下放開 = 轉軸在腳底）→ C。
+
+    回傳 (C, F_solid, F_beam(C=0))。同一條件下，固定 φ = F_solid / F_beam(C=0)。
+    """
+    from .quick import QuickClamp
+
+    F_solid, _, _ = solid_spread(section, leg, E, nu, size, spread=1.0, verbose=verbose)
+    d = 0.01
+
+    def force(C):
+        bl = half_band_line(section, leg, E, nu, curl_C=C)
+        return QuickClamp(bl, bl.points[-1, :2]).run(d, n_steps=1).force[-1] / d
+
+    F0 = force(0.0)
+    return fit_curl_C(force, F_solid), F_solid, F0

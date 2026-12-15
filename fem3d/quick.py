@@ -24,7 +24,7 @@
 剛體：用勁度 = 頭戴最大勁度 × rigid_factor 的梁元素代替（同 fem3d.clamp）。
 Frame 末端：用一根剛性梁綁到頭戴的 frame_tie 節點（預設最近的頭戴節點）。
 
-ㄇ 斷面：EI_factor = φ（見 fem3d.calibrate、docs/ㄇ斷面等效校正.md）。
+ㄇ 斷面：建議用 curl_C（φ 隨曲率變化，見 fem3d.curling）；或固定的 EI_factor = φ。
 蛇籠 Frame：EA_factor、EI_factor 為等效係數（蛇形彈簧段的 EA 遠小於實心斷面）。
 
 求解：Newton-Raphson + 位移控制（fem3d.nonlinear.solve_nonlinear），撐開量分 n 步加上。
@@ -47,6 +47,7 @@ import numpy as np
 from .core import Model
 from .elements import FrameGroup
 from .materials import shear_modulus
+from .curling import CurlingFrameGroup
 from .nonlinear import CorotFrame, solve_nonlinear
 from .rotations import exp_so3
 from .sections import rectangle
@@ -80,6 +81,7 @@ class BeamLine:
     yield_strength: float | None = None
     EA_factor: float = 1.0
     EI_factor: float = 1.0
+    curl_C: float = 0.0          # > 0：平面內 EI × φ(κ) = 1/(1 + C κ²)（斷面捲曲，見 fem3d.curling）
 
     @classmethod
     def from_arrays(cls, points, E, nu, *, b=None, h=None, A=None, I_bend=None, I_lat=None,
@@ -125,7 +127,7 @@ class BeamLine:
         ins = lambda v: np.r_[v[:1], v]  # noqa: E731
         return BeamLine(np.vstack([p0, self.points]), ins(self.A), ins(self.I_bend),
                         ins(self.I_lat), ins(self.J), ins(self.c), self.E, self.nu,
-                        self.yield_strength, self.EA_factor, self.EI_factor)
+                        self.yield_strength, self.EA_factor, self.EI_factor, self.curl_C)
 
     def element_props(self):
         """元素（相鄰兩點）的勁度與應力用斷面性質。"""
@@ -222,16 +224,14 @@ class QuickClamp:
         # 頭戴可變形段：元素 0 .. r-1
         conn = np.column_stack([np.arange(r), np.arange(1, r + 1)])
         sel = slice(0, r)
-        g_band = m.add_group(FrameGroup(conn, pb["EA"][sel], pb["GJ"][sel], pb["EIy"][sel],
-                                        pb["EIz"][sel], REF, A=pb["A"][sel], Wy=pb["W"][sel]))
+        g_band = m.add_group(self._group(bd, conn, pb, sel, m.nodes))
         # 剛體：頭戴 r → 末端 → 轉軸，以及 Frame 末端 → 頭戴
         rigid = [(i, i + 1) for i in range(r, nb - 1)] + ([] if same else [(nb - 1, ih)])
         g_frame, tie = None, None
         if self.frame is not None:
             pf = self.frame.element_props()
             conn_f = np.column_stack([np.arange(nf - 1), np.arange(1, nf)]) + f0
-            g_frame = m.add_group(FrameGroup(conn_f, pf["EA"], pf["GJ"], pf["EIy"], pf["EIz"],
-                                             REF, A=pf["A"], Wy=pf["W"]))
+            g_frame = m.add_group(self._group(self.frame, conn_f, pf, slice(None), m.nodes))
             tie = self.nearest_band_node(self.frame.points[-1]) if self.frame_tie is None \
                 else int(self.frame_tie)
             rigid.append((f0 + nf - 1, tie))
@@ -247,13 +247,22 @@ class QuickClamp:
                     frame=None if self.frame is None else (f0, nf), tie=tie)
         return m, info
 
+    @staticmethod
+    def _group(line, conn, p, sel, nodes):
+        """一般梁，或 curl_C > 0 時 EI 隨曲率變化的梁。"""
+        args = (conn, p["EA"][sel], p["GJ"][sel], p["EIy"][sel], p["EIz"][sel], REF)
+        if line.curl_C > 0:
+            return CurlingFrameGroup(*args, C=line.curl_C, nodes=nodes,
+                                     A=p["A"][sel], Wy=p["W"][sel])
+        return FrameGroup(*args, A=p["A"][sel], Wy=p["W"][sel])
+
     # ------------------------------------------------------------------
     @staticmethod
     def _stress(model, group, x, R):
         """共旋轉梁的最大正向應力與頭頂軸力。"""
         if group is None:
             return np.nan, np.nan
-        el = CorotFrame(group, model.nodes)
+        el = getattr(group, "corot_class", CorotFrame)(group, model.nodes)
         smax, N0 = 0.0, np.nan
         for e, (i, j) in enumerate(group.conn):
             f = el.end_forces(e, x[[i, j]], R[[i, j]])     # [N, Mx1, My1, Mz1, Mx2, My2, Mz2]
@@ -319,7 +328,7 @@ def load_case(path):
 
     def line(sec):
         kw = dict(yield_strength=sec.get("yield"), EA_factor=sec.get("EA_factor", 1.0),
-                  EI_factor=sec.get("EI_factor", 1.0))
+                  EI_factor=sec.get("EI_factor", 1.0), curl_C=sec.get("curl_C", 0.0))
         return BeamLine.from_csv(base / sec["centerline"], sec["E"], sec["nu"], **kw)
 
     hb = cfg["headband"]

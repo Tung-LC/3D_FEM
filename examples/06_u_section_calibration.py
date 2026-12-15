@@ -2,8 +2,10 @@
 
 流程：
     1. 參數化 ㄇ 斷面（翼板朝內），算斷面性質（A、形心半徑、I）
-    2. 線性 Tet10 實體 vs 線性梁，同樣每側撐開 1 mm → 折減係數 φ = F_solid / F_beam
-    3. 大變形梁分析（Newton-Raphson），比較 EI（梁理論）與 φ·EI（校正後）的夾持力曲線
+    2. 線性 Tet10 實體 vs 線性梁，同樣每側撐開 1 mm →
+         固定折減 φ = F_solid / F_beam，以及 φ(κ) = 1/(1 + Cκ²) 的常數 C（fem3d.curling）
+    3. 大變形梁分析（Newton-Raphson），比較三種：EI（梁理論）、固定 φ、φ(κ)
+       φ(κ)：頭戴撐開變直 → 曲率變小 → 斷面捲曲減少 → 變硬（LS-DYNA 驗證見 docs/快速夾持力流程.md）
     4. 輸出實體變形 .vtu（ParaView：Warp By Vector 放大，可看到腹板橫向捲曲）
 
 尺寸是「相似幾何」的示範值，不是任何實際產品。
@@ -19,9 +21,8 @@ import matplotlib.pyplot as plt   # noqa: E402
 import numpy as np                # noqa: E402
 
 from fem3d.cad_section import polygon_properties, u_section  # noqa: E402
-from fem3d.calibrate import beam_model, bending_factor, solid_spread  # noqa: E402
-from fem3d.headband import apply_spread  # noqa: E402
-from fem3d.nonlinear import solve_nonlinear  # noqa: E402
+from fem3d.calibrate import bending_factor, curl_C_from_solid, half_band_line, solid_spread  # noqa: E402
+from fem3d.quick import QuickClamp  # noqa: E402
 from fem3d.post import write_vtu  # noqa: E402
 
 HERE = Path(__file__).parent
@@ -53,22 +54,23 @@ if "--check-rect" in sys.argv:
 _, ms, gs = solid_spread(sec, LEG, E, nu, SIZE, spread=1.0)
 write_vtu(OUT / "06_u_section_solid.vtu", ms, gs)
 
-# ---- 3. 大變形梁 ---------------------------------------------------------------------
+# ---- 3. 大變形梁（半模型，轉軸在腳底：fem3d.quick） --------------------------------------
+C, _, _ = curl_C_from_solid(sec, LEG, E, nu, size=SIZE)
+print(f"φ(κ) = 1/(1 + Cκ²)：C = {C:.0f} mm²（頭頂曲率處 φ = {1 / (1 + C / p['cr']**2):.3f}）")
 curves = {}
-for name, fac in [("beam, EI (section rigid)", 1.0), (f"beam, {phi:.3f}·EI (calibrated)", phi)]:
-    m, _, right = beam_model(sec, LEG, E, nu, EI_factor=fac)
-    apply_spread(m, 0, right, SPREAD_NL)
-    res = solve_nonlinear(m, n_steps=10)
-    lam, F = res.reaction_history(m, right, 0)
-    curves[name] = (2 * SPREAD_NL * lam, F)
-    print(f"{name}: 每側撐開 {SPREAD_NL} mm → 夾持力 {F[-1]:.3f} N")
+for name, kw in [("beam theory (section rigid)", {}), (f"constant phi = {phi:.3f}", dict(EI_factor=phi)),
+                 (f"phi(kappa), C = {C:.0f}", dict(curl_C=C))]:
+    bl = half_band_line(sec, LEG, E, nu, **kw)
+    res = QuickClamp(bl, bl.points[-1, :2]).run(SPREAD_NL, n_steps=10)
+    curves[name] = (2 * res.spread, res.force)
+    print(f"{name}: 每側撐開 {SPREAD_NL} mm → 夾持力 {res.force[-1]:.3f} N")
 
 fig, ax = plt.subplots(figsize=(6, 4))
 for name, (o, F) in curves.items():
     ax.plot(o, F, marker="o", ms=3, label=name)
 ax.set_xlabel("total opening increase [mm]")
 ax.set_ylabel("clamping force [N]")
-ax.set_title(f"U-section headband, phi = {phi:.3f} (linear Tet10 calibration)")
+ax.set_title("U-section headband (linear Tet10 calibration)")
 ax.grid(alpha=0.3)
 ax.legend()
 fig.tight_layout()
