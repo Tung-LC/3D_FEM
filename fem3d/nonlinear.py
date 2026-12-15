@@ -159,10 +159,11 @@ class NonlinearResult:
 
 
 def solve_nonlinear(model, n_steps=20, tol=1e-8, max_iter=25, max_cuts=8, verbose=False,
-                    contacts=(), stabilizers=()):
+                    contacts=(), stabilizers=(), constraints=()):
     """幾何非線性求解。
 
     contacts   ：接觸物件（例如 fem3d.contact.PlaneContact），會隨載重比例 λ 移動。
+    constraints：與 λ 無關、會用到節點轉角的約束（例如 fem3d.sliding.SlidingPairs）。
     stabilizers：只加在切線矩陣、不產生力的穩定彈簧（例如自由轉軸，見 fem3d.clamp）。
                  答案由殘差 = 0 決定，所以它們只影響收斂速度，不影響答案。
 
@@ -200,6 +201,12 @@ def solve_nonlinear(model, n_steps=20, tol=1e-8, max_iter=25, max_cuts=8, verbos
         f_int = np.zeros(ndof)
         for c in contacts:                       # 接觸：當作額外的「內力」（= −接觸力）
             fc, (rc, cc, vc) = c.force_tangent(x, lam_now, model)
+            f_int += fc
+            rows.append(rc)
+            cols.append(cc)
+            vals.append(vc)
+        for c in constraints:                    # 罰函數約束：同樣當作額外內力
+            fc, (rc, cc, vc) = c.force_tangent(x, R, model)
             f_int += fc
             rows.append(rc)
             cols.append(cc)

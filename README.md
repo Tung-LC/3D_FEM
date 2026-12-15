@@ -25,11 +25,12 @@
 
 ```bash
 pip install -r requirements.txt
-pytest                                         # 26 個驗證測試
+pytest                                         # 28 個驗證測試
 python examples/01_headband_beam.py            # 梁模型（讀 examples/data/headband_centerline.csv）
 python examples/02_headband_solid_vs_beam.py   # 解析解 vs 梁 vs Tet10 實體
 python examples/03_headband_large_deformation.py   # 大變形：線性 vs Excel 做法 vs Newton
 python examples/04_compare_with_excel.py 檔案.xlsm  # 讀夾持力 Excel 模型並比較
+python examples/05_headband_frame_sliding.py  # 頭帶 + 蛇籠（frame）滑塊滑動
 ```
 
 輸出在 `examples/output/`（`.png` 圖檔、`.vtu` 可用 ParaView 開啟）。
@@ -51,6 +52,9 @@ fem3d/
     frame3d.py       3D 構架（梁）← 頭戴梁模型
     solid.py         Tet4 / Tet10 / Hex8 ← 頭戴實體模型
   nonlinear.py       大變形：共旋轉梁 + Newton-Raphson
+  sliding.py         頭帶與蛇籠的滑動約束
+  contact.py         節點對平面接觸（耳罩與平板，暫停）
+  clamp.py           頭帶 + 轉軸 + 耳罩 + 平板（暫停）
   rotations.py       3D 旋轉矩陣工具
   materials.py       3D 彈性矩陣、von Mises
   sections.py        矩形斷面性質
