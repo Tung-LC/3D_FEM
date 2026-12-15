@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from pathlib import Path
 
@@ -156,9 +157,15 @@ def main(argv=None):
     if a.mesh is None and (a.sections is None or a.compliance is None):
         ap.error("請給網格/STEP，或同時給 --sections 與 --compliance")
     load = {"target_opening": a.target_opening} if a.target_opening else {"spread": a.spread or 20.0}
-    prepare(a.E, a.nu, a.hinge, a.rigid_from, mesh=a.mesh, sections=a.sections,
-            compliance=a.compliance, out=a.out, name=a.name, part=a.part, up=a.up,
-            mesh_size=a.mesh_size, yield_strength=a.yld, ds=a.ds, smooth=a.smooth, load=load)
+    from .gmsh_io import CadError
+
+    try:
+        prepare(a.E, a.nu, a.hinge, a.rigid_from, mesh=a.mesh, sections=a.sections,
+                compliance=a.compliance, out=a.out, name=a.name, part=a.part, up=a.up,
+                mesh_size=a.mesh_size, yield_strength=a.yld, ds=a.ds, smooth=a.smooth, load=load)
+    except CadError as e:                            # 破面等：只印位置，不印 traceback
+        print(f"\n[CAD 幾何問題]\n{e}", file=sys.stderr)
+        return 2
     return 0
 
 

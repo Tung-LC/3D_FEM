@@ -10,6 +10,10 @@
                用來指定邊界條件（例如「耳罩安裝面」）。曲面編號可以在
                gmsh 圖形介面中打開 STEP 檔，用 Tools → Visibility 查詢。
 """
+import re
+import warnings
+from pathlib import Path
+
 import numpy as np
 
 _TET_TYPE = {1: 4, 2: 11}     # gmsh 元素型別：4 = Tet4, 11 = Tet10
@@ -54,12 +58,106 @@ def _mesh(size, order):
     return _extract(order)
 
 
+class CadError(ValueError):
+    """STEP 幾何有問題（破面、無法劃網格）。訊息內含問題位置（CAD 原始座標，mm）。"""
+
+
+def _fmt_box(b):
+    x0, y0, z0, x1, y1, z1 = b
+    c = [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2]
+    return (f"中心 ({c[0]:.2f}, {c[1]:.2f}, {c[2]:.2f})，範圍 x {x0:.2f}～{x1:.2f}、"
+            f"y {y0:.2f}～{y1:.2f}、z {z0:.2f}～{z1:.2f}")
+
+
+def _open_edges():
+    """找「只接一個面」的邊（自由邊 = 破洞或縫的邊界），相連的歸成一組。
+
+    回傳 [(bbox, 總長, 邊數), ...]，依總長由大到小。
+    """
+    import gmsh
+
+    free = [c for _, c in gmsh.model.getEntities(1)
+            if len(gmsh.model.getAdjacencies(1, c)[0]) == 1]
+    if not free:
+        return []
+    pts = {c: set(gmsh.model.getAdjacencies(1, c)[1].tolist()) for c in free}
+    groups, seen = [], set()
+    for c in free:                                   # 以共用端點把自由邊連成一組
+        if c in seen:
+            continue
+        stack, g = [c], []
+        seen.add(c)
+        while stack:
+            a = stack.pop()
+            g.append(a)
+            for b in free:
+                if b not in seen and pts[a] & pts[b]:
+                    seen.add(b)
+                    stack.append(b)
+        groups.append(g)
+    out = []
+    for g in groups:
+        bb = np.array([gmsh.model.getBoundingBox(1, c) for c in g])
+        box = (*bb[:, :3].min(0), *bb[:, 3:].max(0))
+        length = sum(gmsh.model.occ.getMass(1, c) for c in g)
+        out.append((box, length, len(g)))
+    return sorted(out, key=lambda t: -t[1])
+
+
+def _report_open(path, n_surf):
+    groups = _open_edges()
+    lines = [f"{Path(path).name}：沒有封閉的實體（{n_surf} 個曲面，0 個實體）。"]
+    if groups:
+        lines.append(f"找到 {len(groups)} 處破洞/縫（自由邊：只接一個面的邊），依大小排列：")
+        for i, (box, L, n) in enumerate(groups[:10], 1):
+            lines.append(f"  {i}. 邊界長 {L:.2f} mm（{n} 條邊）：{_fmt_box(box)}")
+        if len(groups) > 10:
+            lines.append(f"  …另外 {len(groups) - 10} 處")
+    else:
+        lines.append("沒有找到自由邊：曲面可能是封閉的，但 CAD 沒有輸出成實體（請匯出實體 / solid）。")
+    lines.append("座標為 STEP 原始座標（mm）。請在 CAD 修補後重新匯出。")
+    return CadError("\n".join(lines))
+
+
+def _report_mesh_failure(path, err):
+    """劃網格失敗：從 gmsh 訊息抓出面的編號、座標，轉成位置。"""
+    import gmsh
+
+    msg = str(err)
+    lines = [f"{Path(path).name}：劃網格失敗（常見原因：破面、面重疊、極小的面或縫）。",
+             "gmsh 訊息：" + "\n    ".join(msg.strip().splitlines()[:12])]
+    surfs = sorted({int(t) for t in re.findall(r"[Ss]urface\s+(\d+)", msg)})
+    valid = {t for _, t in gmsh.model.getEntities(2)}
+    for t in [t for t in surfs if t in valid][:10]:
+        lines.append(f"  面 {t}：{_fmt_box(gmsh.model.getBoundingBox(2, t))}")
+    num = r"(-?[\d.]+(?:e[-+]?\d+)?)"
+    for x, y, z in re.findall(rf"\(\s*{num}\s*,\s*{num}\s*,\s*{num}\s*\)", msg)[:10]:
+        lines.append(f"  位置：({float(x):.2f}, {float(y):.2f}, {float(z):.2f})")
+    for box, L, n in _open_edges()[:5]:
+        lines.append(f"  自由邊（破洞/縫）長 {L:.2f} mm：{_fmt_box(box)}")
+    lines.append("座標為 STEP 原始座標（mm）；若有切半，位置仍是原始座標。也可以試著把 --mesh-size 調小。")
+    return CadError("\n".join(lines))
+
+
+def _with_log(err):
+    """gmsh 的例外訊息通常很短，細節（面編號、座標）在 log 裡：一起附上。"""
+    import gmsh
+
+    log = [m for m in gmsh.logger.get() if m.startswith(("Error", "Warning"))]
+    return str(err) + ("\n" + "\n".join(log[-20:]) if log else "")
+
+
 def mesh_step(path, size, order=2, verbose=False, half=False):
     """讀取 STEP 檔並產生四面體網格。
 
     size  : 目標網格尺寸（和 CAD 同單位，建議 ≤ 厚度的一半）
     order : 1 = Tet4，2 = Tet10（建議）
     half  : True 時只保留 x ≥ 0 的部分（用一個大盒子做布林交集），對稱面在 x = 0
+
+    幾何有問題時丟出 CadError，訊息列出問題位置：
+        沒有實體 → 自由邊（只接一個面的邊 = 破洞、縫）分組後的位置與長度
+        劃網格失敗 → gmsh 指出的面、座標
+    多個實體（例如分開畫的肋）會先做 fragment，讓接觸面的網格相連。
     """
     import gmsh
 
@@ -68,18 +166,40 @@ def mesh_step(path, size, order=2, verbose=False, half=False):
         gmsh.option.setNumber("General.Terminal", int(verbose))
         gmsh.model.add("cad")
         occ = gmsh.model.occ
-        vols = occ.importShapes(str(path))
-        vols = [v for v in vols if v[0] == 3]
-        if not vols:
-            raise ValueError("STEP 檔中沒有實體（只有曲面？）。請先修補成實體，例如用 FreeCAD")
+        ents = occ.importShapes(str(path))
         occ.synchronize()
+        vols = [v for v in ents if v[0] == 3] or gmsh.model.getEntities(3)
+        if not vols:
+            # 只有曲面：縫合（sew）相鄰的面再試著組成實體；剩下的自由邊才是真正的破洞/縫
+            gmsh.model.remove()
+            gmsh.model.add("cad")
+            gmsh.option.setNumber("Geometry.OCCSewFaces", 1)
+            gmsh.option.setNumber("Geometry.OCCMakeSolids", 1)
+            ents = occ.importShapes(str(path))
+            occ.synchronize()
+            vols = gmsh.model.getEntities(3)
+            if not vols:
+                raise _report_open(path, len(gmsh.model.getEntities(2)))
+            warnings.warn(f"{Path(path).name} 不是實體（只有曲面），已自動縫合成實體；"
+                          "建議在 CAD 確認後匯出實體", stacklevel=2)
+        if len(vols) > 1:
+            vols, _ = occ.fragment(vols[:1], vols[1:])
+            vols = [v for v in vols if v[0] == 3]
+            occ.synchronize()
         if half:
             x0, y0, z0, x1, y1, z1 = gmsh.model.getBoundingBox(-1, -1)
             if x0 < -1e-6:
                 box = occ.addBox(0, y0 - 1, z0 - 1, x1 + 1, y1 - y0 + 2, z1 - z0 + 2)
                 occ.intersect(vols, [(3, box)])
                 occ.synchronize()
-        return _mesh(size, order)
+        gmsh.logger.start()
+        try:
+            out = _mesh(size, order)
+        except Exception as e:                       # gmsh 的錯誤都是 Exception
+            raise _report_mesh_failure(path, _with_log(e)) from e
+        if len(out[1]) == 0:
+            raise _report_mesh_failure(path, _with_log("沒有產生任何四面體"))
+        return out
     finally:
         gmsh.finalize()
 

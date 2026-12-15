@@ -94,3 +94,54 @@ def test_prepare_sections_and_compliance(tmp_path):
     q = load_case(res["toml"])[0]
     d = 0.01
     assert np.isclose(d / q.run(d, n_steps=1).force[-1], 1.5 * beam, rtol=1e-3)
+
+
+def _box_faces(path, drop_top=False, shift_top=0.0):
+    """箱子 [0,10]×[0,10]×[0,5] 的 6 個面（不是實體）寫成 STEP；可拿掉或平移頂面。"""
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        occ = gmsh.model.occ
+        v = occ.addBox(0, 0, 0, 10, 10, 5)
+        occ.synchronize()
+        faces = gmsh.model.getBoundary([(3, v)], oriented=False)
+        occ.remove([(3, v)])
+        occ.synchronize()
+        top = [f for f in faces if abs(gmsh.model.getBoundingBox(*f)[2] - 5) < 1e-3]
+        if drop_top or shift_top:
+            occ.remove(top)
+        if shift_top:
+            occ.addRectangle(shift_top, 0, 5, 10, 10)
+        occ.synchronize()
+        gmsh.write(str(path))
+    finally:
+        gmsh.finalize()
+
+
+def test_step_reports_hole_location(tmp_path):
+    from fem3d.gmsh_io import CadError, mesh_step
+
+    path = tmp_path / "hole.step"
+    _box_faces(path, drop_top=True)
+    with pytest.raises(CadError, match=r"(?s)1 處破洞.*中心 \(5\.00, 5\.00, 5\.00\)"):
+        mesh_step(path, 2.0)
+
+
+def test_step_reports_gap(tmp_path):
+    from fem3d.gmsh_io import CadError, mesh_step
+
+    path = tmp_path / "gap.step"
+    _box_faces(path, shift_top=0.2)
+    with pytest.raises(CadError, match=r"2 處破洞") as e:
+        mesh_step(path, 2.0)
+    assert "x 10.00～10.20" in str(e.value)
+
+
+def test_step_surfaces_only_are_sewn(tmp_path):
+    from fem3d.gmsh_io import mesh_step
+
+    path = tmp_path / "shell.step"
+    _box_faces(path)
+    with pytest.warns(UserWarning, match="自動縫合"):
+        X, conn, _ = mesh_step(path, 2.0)
+    assert len(conn) > 0
