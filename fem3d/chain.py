@@ -205,19 +205,99 @@ class Earcup:
 
 
 @dataclass
+class FoamPad:
+    """耳墊朝向頭的那一面：一排「只受壓」的彈簧點（耳罩原始位置、模型座標 x, y）。
+
+    k = E × 面積 / 厚度（泡棉當線彈性；E 用 LS-DYNA 常用的 0.1 MPa，或為了收斂用 10 MPa）。
+    """
+    points: np.ndarray      # (n, 2)
+    area: np.ndarray        # (n,) mm²（投影到耳墊面）
+    thickness: np.ndarray   # (n,) mm（該處泡棉厚度，沿耳墊面法向）
+
+    def stiffness(self, E):
+        return float(E) * self.area / np.maximum(self.thickness, 1e-6)
+
+    @classmethod
+    def from_surface(cls, xyz, tri, cup: "Earcup", ds=2.0, dh=0.5):
+        """耳墊零件的表面三角形（模型座標）→ 接觸面上的彈簧點。
+
+        1. 耳墊面方向 t = 29→30（單位向量），朝頭的法向 n = t 的垂直方向中 x 分量 < 0 的那個
+        2. 每個三角形：形心沿 t 的座標 s、沿 n 的高度 h、面積 × |法向 · n|（投影面積）
+        3. 沿 s 每 ds 一格：該格 h 的範圍 [h_min, h_max] = 泡棉厚度；h 高於中間的三角形 = 朝頭的面
+           （|法向 · n| < 0.5 的側面不算）
+        4. 同一格再依 h 每 dh 合併成一個彈簧點（位置 = 面積加權形心）
+        """
+        xyz, tri = np.asarray(xyz, float), np.asarray(tri, int)
+        t = cup.pad2 - cup.pad
+        t = t / np.linalg.norm(t)
+        n = np.array([-t[1], t[0]])
+        if n[0] > 0:
+            n = -n
+        v = xyz[tri]
+        c = v.mean(axis=1)
+        cr = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
+        A = 0.5 * np.linalg.norm(cr, axis=1)
+        cosn = np.abs(cr[:, :2] @ n) / np.maximum(2 * A, 1e-30)
+        s_, h_ = c[:, :2] @ t, c[:, :2] @ n
+        ib = np.floor((s_ - s_.min()) / ds).astype(int)
+        pts, area, thick = [], [], []
+        for b in np.unique(ib):
+            m = ib == b
+            hmin, hmax = h_[m].min(), h_[m].max()
+            if hmax - hmin < 1e-6:
+                continue
+            front = m & (h_ > 0.5 * (hmin + hmax)) & (cosn > 0.5)
+            if not front.any():
+                continue
+            ih = np.floor((hmax - h_[front]) / dh).astype(int)
+            for j in np.unique(ih):
+                sel = np.where(front)[0][ih == j]
+                w = A[sel] * cosn[sel]
+                pts.append((c[sel, :2] * w[:, None]).sum(0) / w.sum())
+                area.append(w.sum())
+                thick.append(hmax - hmin)
+        if not pts:
+            raise ValueError("耳墊零件上找不到朝向頭的面（請確認選的是耳墊、點 29→30 的方向）")
+        return cls(np.array(pts), np.array(area), np.array(thick))
+
+    def save(self, path):
+        np.savez_compressed(path, points=self.points, area=self.area, thickness=self.thickness)
+
+    @classmethod
+    def load(cls, path):
+        d = np.load(path)
+        return cls(d["points"], d["area"], d["thickness"])
+
+
+@dataclass
 class ChainResult(QuickResult):
     width: np.ndarray = None        # 頭寬（開口）
     hc: np.ndarray = None
     cup_angle: np.ndarray = None    # [deg]
     cup: list = field(default_factory=list)   # 每步耳罩三點 (3, 2)
+    pad_force: list = field(default_factory=list)   # 耳墊接觸時：每步各彈簧點的力 [N]
+    pad_points: list = field(default_factory=list)  # 每步各彈簧點目前位置 (n, 2)
+
+    @property
+    def pressure_center(self):
+        """耳墊接觸時：每步壓力中心沿耳墊面的位置（0 = 下緣、1 = 上緣；沒有接觸為 nan）。"""
+        out = []
+        for F, P in zip(self.pad_force, self.pad_points):
+            if F.sum() <= 0:
+                out.append(np.nan)
+                continue
+            y = P[:, 1]
+            out.append(((F * y).sum() / F.sum() - y.min()) / max(np.ptp(y), 1e-12))
+        return np.array(out)
 
     def table(self):
+        pc = self.pressure_center if self.pad_force else None
         head = "頭寬[mm]  撐開/側[mm]  夾持力[N]  夾持力[gf]  Hc[mm]  耳罩角度[deg]  最大應力[MPa]"
-        lines = [head]
+        lines = [head + ("  壓力中心(0下緣/1上緣)" if pc is not None else "")]
         for i in range(len(self.spread)):
             lines.append(f"{self.width[i]:8.2f} {self.spread[i]:11.2f} {self.force[i]:10.3f} "
                          f"{self.force_gf[i]:10.1f} {self.hc[i]:7.2f} {self.cup_angle[i]:13.2f} "
-                         f"{self.band_stress[i]:13.1f}")
+                         f"{self.band_stress[i]:13.1f}" + (f" {pc[i]:12.2f}" if pc is not None else ""))
         return "\n".join(lines)
 
     def to_csv(self, path):
@@ -225,6 +305,9 @@ class ChainResult(QuickResult):
                 "band_stress"]
         vals = [self.width, self.spread, self.force, self.force_gf, self.hc, self.cup_angle,
                 self.hinge_dy, self.band_stress]
+        if self.pad_force:
+            cols.append("pressure_center")
+            vals.append(self.pressure_center)
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(cols)
@@ -237,6 +320,12 @@ class ChainClamp:
     band: BeamLine                # 可變形鏈（點 1..27）
     cup: Earcup
     rigid_factor: float = 1e3
+    pad: FoamPad | None = None    # 耳墊接觸面（鎖定轉軸時改用平板壓耳墊彈簧）
+    foam_E: float = 0.0           # 泡棉 E [MPa]；0 = 不用耳墊接觸（同 Excel：力加在點 29）
+
+    @property
+    def contact_mode(self):
+        return self.cup.locked and self.pad is not None and self.foam_E > 0
 
     def quick(self) -> QuickClamp:
         """等效的 QuickClamp：鏈末端 → 施力點為剛性臂（free：轉軸 28；locked：耳墊 29）。"""
@@ -244,6 +333,8 @@ class ChainClamp:
 
     @property
     def width0(self):
+        if self.contact_mode:                        # 平板剛好碰到耳墊最內側的點
+            return 2.0 * self.pad.points[:, 0].min()
         return self.cup.width(self.cup.points(self.cup.load_point))
 
     def spread_for_width(self, width):
@@ -251,21 +342,55 @@ class ChainClamp:
         return (width - self.width0) / 2.0
 
     def run(self, width, n_steps=20, verbose=False, **kw) -> ChainResult:
-        """撐開到頭寬 width（mm），分 n_steps 步。"""
-        r = self.quick().run(self.spread_for_width(width), n_steps=n_steps, verbose=verbose, **kw)
+        """撐開到頭寬 width（mm），分 n_steps 步。
+
+        一般：施力點（轉軸 / 耳墊點 29）給定 X 位移。
+        耳墊接觸（contact_mode）：耳墊彈簧點剛性連在耳墊點 29 上，平板從剛好碰到最內側的點
+        移到 x = width/2；每次疊代依目前位置判斷哪些點被壓到（PlaneContact），
+        夾持力 = 彈簧力合計，頭寬 = 2 × 平板位置（同 LS-DYNA 的兩片平板距離）。
+        """
+        q = self.quick()
+        contact = None
+        if self.contact_mode:
+            from .contact import RigidPadContact
+
+            x0 = self.pad.points[:, 0].min()
+            if width / 2 <= x0:
+                raise ValueError(f"目標頭寬必須大於初始頭寬 {2 * x0:.1f} mm")
+            k = self.pad.stiffness(self.foam_E)
+            contact = lambda info: RigidPadContact(info["hinge"], self.pad.points,  # noqa: E731
+                                                   self.cup.load_point, [x0, 0, 0],
+                                                   [width / 2, 0, 0], [1, 0, 0], k, "pad",
+                                                   smooth=np.minimum(0.01, 1e-4 / k))
+            kw.setdefault("max_cuts", 12)
+        r = q.run(self.spread_for_width(width), n_steps=n_steps, verbose=verbose, contact=contact,
+                  **kw)
+        pad_f, pad_p = [], []
+        if contact is not None:
+            pad_f.append(np.zeros(len(self.pad.points)))
+            pad_p.append(self.pad.points.copy())
+            for k_, st in enumerate(q.last_steps, 1):
+                pad_f.append(st.contact_forces[0][:, 0].copy())
+                band, _f, arm = r.shapes[k_]
+                pad_p.append(self.cup.transform(self.pad.points, arm[1, :2], r.hinge_rot[k_])[:, :2])
+        lam = np.r_[0.0, [st.lam for st in q.last_steps]]
         cups, W, hc, ang = [], [], [], []
         for k, (band, _frame, arm) in enumerate(r.shapes):
             theta = r.hinge_rot[k]
             pts = self.cup.points(arm[1, :2], theta)
             cups.append(pts)
-            W.append(self.cup.width(pts))
+            if contact is not None:
+                W.append(self.width0 + lam[k] * (width - self.width0))
+            else:
+                W.append(self.cup.width(pts))
             ymax = max(band[:, 1].max(), pts[:, 1].max())
             hc.append(ymax - pts[1, 1] - self.cup.hc_offset)
             ang.append(self.cup.angle(pts))
         W = np.array(W)
         return ChainResult(r.spread, W, r.force, r.hinge_dy, r.hinge_rot, r.band_stress,
                            r.frame_stress, r.frame_axial, r.shapes, r.band_rot,
-                           width=W, hc=np.array(hc), cup_angle=np.array(ang), cup=cups)
+                           width=W, hc=np.array(hc), cup_angle=np.array(ang), cup=cups,
+                           pad_force=pad_f, pad_points=pad_p)
 
 
 def chain_from_sections(sec: ChainSections, E, nu, *, locked=False, pad_t=0.0, pad_comp=0.0,
@@ -299,6 +424,8 @@ def load_chain_case(path):
     pad_thickness = 15
     pad_compression = 16        # %
     hc_offset = 0
+    pad = "chain_pad.npz"       # 可省略：耳墊朝頭的面（鎖定轉軸時平板壓耳墊彈簧）
+    foam_E = 0.1                # 泡棉 E [MPa]；0 = 力加在點 29（同 Excel）
     [load]
     target_width = 150
     steps = 20
@@ -318,6 +445,9 @@ def load_chain_case(path):
                             hc_offset=cp.get("hc_offset", 0.0), yield_strength=ch.get("yield"),
                             curl_C=ch.get("curl_C", 0.0),
                             rigid_factor=cfg.get("solver", {}).get("rigid_factor", 1e3))
+    if cp.get("pad") and (path.parent / cp["pad"]).exists():
+        q.pad = FoamPad.load(path.parent / cp["pad"])
+        q.foam_E = float(cp.get("foam_E", 0.1))
     return q, float(ld["target_width"]), int(ld.get("steps", 20))
 
 
@@ -330,6 +460,8 @@ def main(argv=None):
         return 1
     path = Path(argv[0])
     q, width, steps = load_chain_case(path)
+    if q.contact_mode:
+        print(f"耳墊接觸：{len(q.pad.points)} 個彈簧點，泡棉 E = {q.foam_E:g} MPa（頭寬 = 兩片平板距離）")
     print(f"耳罩：{'鎖定轉軸' if q.cup.locked else '轉軸可轉'}；初始頭寬 {q.width0:.2f} mm → "
           f"目標 {width:.2f} mm，{steps} 步")
     res = q.run(width, n_steps=steps)

@@ -183,3 +183,96 @@ def test_step_surface_shifted(tmp_path):
     xyz, tri = step_surface(step, [2], x0=-5.0)
     assert len(tri) > 0
     assert np.isclose(xyz[:, 0].min(), 55.0, atol=1e-6)       # 方塊 x 50..70 平移 +5
+
+
+# =============================================================================
+# 耳墊接觸（平板壓一排只受壓的彈簧，鎖定轉軸）
+# =============================================================================
+def test_rigid_pad_contact_tangent():
+    """RigidPadContact 的切線勁度 = 內力的數值微分（含力臂隨轉動改變的幾何項）。"""
+    from fem3d.contact import RigidPadContact
+    from fem3d.core import Model
+    from fem3d.rotations import exp_so3
+
+    m = Model(np.array([[10.0, 0, 0], [20.0, 0, 0]]), 6)
+    pts = np.array([[8.0, -5.0], [9.0, 3.0], [8.5, 8.0]])
+    c = RigidPadContact(1, pts, [20.0, 0.0], [5, 0, 0], [12, 0, 0], [1, 0, 0],
+                        [3.0, 5.0, 2.0], smooth=0.05)
+    x = m.nodes.copy()
+    x[1] += [0.3, -0.2, 0]
+    R = np.tile(np.eye(3), (2, 1, 1))
+    R[1] = exp_so3(np.array([0, 0, 0.2]))
+    f0, (r, cc, v) = c.force_tangent(x, 0.6, m, R)
+    K = np.zeros((12, 12))
+    np.add.at(K, (r, cc), v)
+    idx = [6, 7, 11]
+    h = 1e-6
+    for j, d in enumerate(idx):
+        xp, Rp = x.copy(), R.copy()
+        if d < 9:
+            xp[1, d - 6] += h
+        else:
+            Rp[1] = exp_so3(np.array([0, 0, h])) @ R[1]
+        f1, _ = c.force_tangent(xp, 0.6, m, Rp)
+        assert np.allclose((f1 - f0)[idx] / h, K[np.ix_(idx, [d])].ravel(), rtol=1e-4, atol=1e-6)
+
+
+def test_foam_pad_from_box():
+    """方塊耳墊（厚 10，面向 −x）：只取朝頭的面，面積、厚度正確。"""
+    from fem3d.chain import FoamPad
+
+    gmsh = pytest.importorskip("gmsh")
+    gmsh.initialize(interruptible=False)
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.occ.addBox(40, -40, -10, 10, 30, 20)       # x 40..50（朝頭的面 x = 40）、y −40..−10
+        gmsh.model.occ.synchronize()
+        gmsh.option.setNumber("Mesh.MeshSizeMax", 2.0)
+        gmsh.model.mesh.generate(2)
+        _, xyz, _ = gmsh.model.mesh.getNodes()
+        _, nt = gmsh.model.mesh.getElementsByType(2)
+        xyz = xyz.reshape(-1, 3)
+        tri = (nt.astype(int) - 1).reshape(-1, 3)
+    finally:
+        gmsh.finalize()
+    cup = Earcup([60, -25], [40, -35], [40, -15], locked=True)
+    pad = FoamPad.from_surface(xyz, tri, cup)
+    assert np.allclose(pad.points[:, 0], 40.0, atol=1e-6)
+    assert pad.area.sum() == pytest.approx(30 * 20, rel=1e-6)
+    assert np.allclose(pad.thickness, 10.0, atol=1e-6)
+
+
+def test_pad_single_point_equals_point_load(tmp_path):
+    """耳墊只有點 29 一個很硬的彈簧 → 和「力加在點 29」（同 Excel 鎖定）相同。"""
+    from fem3d.chain import FoamPad
+
+    sec = ChainSections.from_csv(_params_csv(tmp_path / "c.csv"))
+    q0 = chain_from_sections(sec, 2000.0, 0.38, locked=True)
+    W = q0.width0 + 4.0
+    r0 = q0.run(W, n_steps=4)
+    q1 = chain_from_sections(sec, 2000.0, 0.38, locked=True)
+    q1.pad = FoamPad(q1.cup.pad[None], np.array([100.0]), np.array([1.0]))
+    q1.foam_E = 1e4                                     # k = 1e6 N/mm → 穿入量可忽略
+    r1 = q1.run(W, n_steps=4)
+    assert q1.width0 == pytest.approx(q0.width0)
+    assert r1.force[-1] == pytest.approx(r0.force[-1], rel=2e-3)
+
+
+def test_pad_edge_contact_lower_force(tmp_path):
+    """耳墊面下緣先碰到（耳罩上緣往外傾）→ 力臂較長 → 夾持力比「力加在點 29」小。"""
+    from fem3d.chain import FoamPad
+
+    sec = ChainSections.from_csv(_params_csv(tmp_path / "c.csv"))
+    q = chain_from_sections(sec, 2000.0, 0.38, locked=True)
+    q.cup.pad2 = q.cup.pad + [5.0, 20.0]                # 29→30 往外傾
+    s = np.linspace(-1.0, 1.0, 11)[:, None]
+    pts = q.cup.pad + s * [5.0, 20.0]                   # 面上 11 點，下緣在 29 之下
+    q.pad = FoamPad(pts, np.full(11, 20.0), np.full(11, 10.0))
+    q.foam_E = 1.0
+    W = q.width0 + 6.0
+    r = q.run(W, n_steps=6)
+    q2 = chain_from_sections(sec, 2000.0, 0.38, locked=True)
+    q2.cup.pad2 = q.cup.pad2
+    r2 = q2.run(q2.width0 + 6.0, n_steps=6)
+    assert 0 < r.force[-1] < r2.force[-1]
+    assert r.pressure_center[-1] < 0.3                  # 壓力集中在下緣

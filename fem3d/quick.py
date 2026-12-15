@@ -307,12 +307,21 @@ class QuickClamp:
             smax = np.nan if smax == 0.0 else smax
         return smax, N0
 
-    def run(self, spread, n_steps=20, verbose=False, **kw):
-        """每側在轉軸處撐開 spread（mm），分 n_steps 步。"""
+    def run(self, spread, n_steps=20, verbose=False, contact=None, **kw):
+        """每側在轉軸處撐開 spread（mm），分 n_steps 步。
+
+        contact：make(info) → 接觸物件（例如平板壓耳墊，fem3d.contact.RigidPadContact）。
+                 給的話轉軸不給定位移，由平板移動撐開，夾持力 = 接觸力合計（X 方向），spread 不使用。
+        """
         m, info = self.build()
         ih = info["hinge"]
-        m.fix(ih, 0, float(spread))
-        res = solve_nonlinear(m, n_steps=n_steps, verbose=verbose, **kw)
+        contacts = ()
+        if contact is None:
+            m.fix(ih, 0, float(spread))
+        else:
+            contacts = (contact(info),)
+        res = solve_nonlinear(m, n_steps=n_steps, verbose=verbose, contacts=contacts, **kw)
+        self.last_info, self.last_steps = info, res.steps
 
         X0 = m.nodes
         out = {k: [0.0] for k in ("spread", "force", "dy", "rot")}
@@ -324,7 +333,10 @@ class QuickClamp:
             x = X0 + st.u
             R = exp_so3(st.rot)
             out["spread"].append(st.u[ih, 0])
-            out["force"].append(st.reactions[m.dof(ih, 0)])     # 轉軸給定位移處的反力
+            if contact is None:
+                out["force"].append(st.reactions[m.dof(ih, 0)])     # 轉軸給定位移處的反力
+            else:
+                out["force"].append(st.contact_forces[0][:, 0].sum())  # 平板給的力（X）
             out["dy"].append(st.u[ih, 1])
             out["rot"].append(st.rot[ih, 2])
             s, _ = self._stress(m, info["g_band"], x, R)

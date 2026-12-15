@@ -64,6 +64,27 @@ def save_cup_surface(path, step, bodies, x_shift, up, max_tri=20000):
     return Path(path)
 
 
+def is_pad_name(name):
+    import re
+
+    return re.search(r"CUSHION|PAD|FOAM", name, re.I) is not None
+
+
+def save_pad(path, step, bodies, x_shift, up, cup, n_size=120):
+    """耳墊零件 → 朝頭的面上的彈簧點（fem3d.chain.FoamPad）存 .npz；失敗回傳 None。"""
+    from .chain import FoamPad
+    from .gmsh_io import step_surface
+
+    try:
+        xyz, tri = step_surface(step, bodies, x_shift, n_size=n_size)
+        q = xyz if up == "y" else np.column_stack([xyz[:, 0], xyz[:, 2], -xyz[:, 1]])
+        FoamPad.from_surface(q, tri, cup).save(path)
+    except Exception as e:                           # noqa: BLE001
+        print(f"注意：耳墊接觸面抽不出來（{e}），鎖定轉軸時改成力加在點 29")
+        return None
+    return Path(path)
+
+
 def check_connected(X, conn, body, rigid, names):
     """每塊相連的實體都要接到對稱面（x = 0）或剛體區，否則是浮動的零件（勁度矩陣奇異）。"""
     from scipy.sparse import coo_matrix
@@ -170,13 +191,16 @@ def mesh_chain(step, P, x_shift, bodies, size, up="z", rigid_len=0.0, verbose=Tr
 def prepare_chain(sections, E, nu, *, step=None, bodies=None, body_E=None, compliance=None,
                   calibrate=True, mesh_size=1.5, up="z", rigid_len=0.0, locked=False, pad_t=0.0,
                   pad_comp=0.0, hc_offset=0.0, yield_strength=None, target_width=None, steps=20,
-                  out=".", name="chain", verbose=True, c_prefix=None, cup_bodies=None):
+                  out=".", name="chain", verbose=True, c_prefix=None, cup_bodies=None,
+                  pad_bodies=None, foam_E=0.1):
     """回傳 dict（C、柔度、輸出檔路徑…）。
 
     E      : 鏈的逐元素 E（純量或長度 = 可變形元素數）
     bodies : STEP 中會變形的零件編號（fem3d.gmsh_io.step_bodies 的順序）；body_E：各零件的 E
     pad_comp：壓縮率（0.16 = 16%）
     cup_bodies：只畫外觀的零件（耳殼、耳墊；跟著耳罩剛體運動）；None = 沒選的其他零件
+    pad_bodies：耳墊零件（抽出朝頭的面當接觸彈簧，鎖定轉軸時使用）；None = 名稱有
+                CUSHION / PAD / FOAM 的零件；foam_E：泡棉 E [MPa]（0 = 不用耳墊接觸）
     calibrate=False 或沒有 STEP/compliance → C = 0（純梁理論，同 Excel）
     """
     t0 = time.time()
@@ -202,7 +226,7 @@ def prepare_chain(sections, E, nu, *, step=None, bodies=None, body_E=None, compl
               f"施力點 = {'耳墊點（鎖定轉軸）' if locked else '轉軸'} "
               f"({q0.cup.load_point[0]:.2f}, {q0.cup.load_point[1]:.2f})；初始頭寬 {q0.width0:.1f} mm")
 
-    surf, cup_surf, comp, comp_src = None, None, None, "無（純梁理論）"
+    surf, cup_surf, pad_file, comp, comp_src = None, None, None, None, "無（純梁理論）"
     if step is not None:                             # 網格：畫變形實體用；沒給柔度時也用來校正
         from .gmsh_io import step_bodies
 
@@ -231,6 +255,12 @@ def prepare_chain(sections, E, nu, *, step=None, bodies=None, body_E=None, compl
             cup_surf = save_cup_surface(out / f"{name}_cup.npz", step, others, sec.x_shift, up)
             if verbose and cup_surf:
                 print(f"耳罩外觀：{', '.join(names[b] for b in others)}")
+        if pad_bodies is None:
+            pad_bodies = [i for i in range(len(names)) if i not in bodies and is_pad_name(names[i])]
+        if pad_bodies:
+            pad_file = save_pad(out / f"{name}_pad.npz", step, pad_bodies, sec.x_shift, up, q0.cup)
+            if verbose and pad_file:
+                print(f"耳墊接觸面：{', '.join(names[b] for b in pad_bodies)}")
         if calibrate and compliance is None:
             top_point = (0.0, P[0, 1], X[:, 2].mean())
             comp, _ = clamp_compliance_solid(X, conn, Ee, nu, rigid, q0.cup.load_point,
@@ -274,6 +304,8 @@ pad_thickness = {pad_t}
 pad_compression = {pad_comp * 100:g}  # %
 hc_offset = {hc_offset}
 {f'surface = "{cup_surf.name}"          # 耳殼、耳墊外觀（剛體）' if cup_surf else ""}
+{f'pad = "{pad_file.name}"              # 耳墊朝頭的面（接觸彈簧點）' if pad_file else ""}
+foam_E = {foam_E:g}                 # 泡棉 E [MPa]：鎖定轉軸時用平板壓耳墊（0 = 力加在點 29，同 Excel）
 
 [load]
 target_width = {target_width:g}
@@ -307,6 +339,10 @@ def main(argv=None):
     ap.add_argument("--pad-thickness", type=float, default=0.0)
     ap.add_argument("--pad-compression", type=float, default=0.0, help="壓縮率 %%")
     ap.add_argument("--hc-offset", type=float, default=0.0)
+    ap.add_argument("--pad-bodies", type=int, nargs="*",
+                    help="耳墊零件編號（預設：名稱有 CUSHION/PAD/FOAM 的零件）")
+    ap.add_argument("--foam-E", type=float, default=0.1,
+                    help="泡棉 E MPa：鎖定轉軸時平板壓耳墊（0 = 力加在點 29，同 Excel）")
     ap.add_argument("--target-width", type=float, help="目標頭寬（開口）mm")
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--out", default=".")
@@ -320,7 +356,7 @@ def main(argv=None):
                       rigid_len=a.rigid_len, locked=a.locked, pad_t=a.pad_thickness,
                       pad_comp=a.pad_compression / 100.0, hc_offset=a.hc_offset,
                       yield_strength=a.yld, target_width=a.target_width, steps=a.steps,
-                      out=a.out, name=a.name)
+                      out=a.out, name=a.name, pad_bodies=a.pad_bodies, foam_E=a.foam_E)
     except CadError as e:
         print(f"\n[CAD 幾何問題]\n{e}", file=sys.stderr)
         return 2

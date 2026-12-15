@@ -200,7 +200,10 @@ def solve_nonlinear(model, n_steps=20, tol=1e-8, max_iter=25, max_cuts=8, verbos
         rows, cols, vals = [], [], []
         f_int = np.zeros(ndof)
         for c in contacts:                       # 接觸：當作額外的「內力」（= −接觸力）
-            fc, (rc, cc, vc) = c.force_tangent(x, lam_now, model)
+            if getattr(c, "uses_rotation", False):
+                fc, (rc, cc, vc) = c.force_tangent(x, lam_now, model, R)
+            else:
+                fc, (rc, cc, vc) = c.force_tangent(x, lam_now, model)
             f_int += fc
             rows.append(rc)
             cols.append(cc)
@@ -286,7 +289,8 @@ def solve_nonlinear(model, n_steps=20, tol=1e-8, max_iter=25, max_cuts=8, verbos
         reactions = np.zeros(ndof)
         reactions[p] = (f_int - F_ext)[p]
         rotvec = log_so3(R)
-        cf = [c.forces(x, lam) for c in contacts]
+        cf = [c.forces(x, lam, R) if getattr(c, "uses_rotation", False) else c.forces(x, lam)
+              for c in contacts]
         result.steps.append(StepResult(lam, x - X0, rotvec, reactions, it, cf))
         if verbose:
             print(f"  λ = {lam:.4f}，疊代 {it} 次")

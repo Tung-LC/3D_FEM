@@ -232,7 +232,7 @@ class App:
         c = self.cfg
         keys = dict(src="chain", csv="", step="", up="z", x0="", E="2400", nu="0.38", yld="",
                     hx="", hu="", size="1.5", rx="", ru="", rlen="0", outdir="", name="headband",
-                    cupmode="free", pad_t="0", pad_c="16", hc_off="0")
+                    cupmode="free", pad_t="0", pad_c="16", hc_off="0", foamE="0.1")
         self.v1 = {k: tk.StringVar(value=c.get("t1_" + k, d)) for k, d in keys.items()}
         for k in ("hx", "hu", "rx", "ru", "x0"):        # 換了模型不沿用
             self.v1[k].set("")
@@ -306,6 +306,10 @@ class App:
         self._row(f, 2, "耳墊厚度", self.v1["pad_t"], 8, "mm")
         self._row(f, 3, "壓縮率", self.v1["pad_c"], 8, "%（常用 16）")
         self._row(f, 4, "Hc 扣除", self.v1["hc_off"], 8, "mm（點 1 到頭戴底部）")
+        self._row(f, 5, "泡棉 E", self.v1["foamE"], 8, "MPa（0 = 力加在點 29）")
+        ttk.Label(f, text="鎖定轉軸時：平板壓耳墊（零件名稱有 CUSHION、PAD 的\n朝頭的面），"
+                          "受力點自動算；頭寬 = 兩片平板距離，\n耳墊厚度、壓縮率不使用",
+                  foreground="gray", justify="left").grid(row=6, column=0, columnspan=3, sticky="w")
 
         f = fr["hinge"] = ttk.LabelFrame(left, text="耳罩轉軸（CAD 座標）", padding=4)
         self._row(f, 0, "X", self.v1["hx"], 10, "mm")
@@ -678,6 +682,7 @@ class App:
             pad_t = _float(self.v1["pad_t"].get() or "0", "耳墊厚度")
             pad_c = _float(self.v1["pad_c"].get() or "0", "壓縮率") / 100.0
             hc_off = _float(self.v1["hc_off"].get() or "0", "Hc 扣除")
+            foamE = _float(self.v1["foamE"].get() or "0", "泡棉 E")
             up = self.v1["up"].get()
             used = [i for i, r in enumerate(self.body_rows) if r["use"]]
             if step is not None and self.body_rows and not used:
@@ -703,6 +708,7 @@ class App:
             return prepare_chain(csv_path, elemE, nu, step=step, bodies=used or None,
                                  body_E=body_E or None, mesh_size=size, up=up, rigid_len=rlen,
                                  locked=locked, pad_t=pad_t, pad_comp=pad_c, hc_offset=hc_off,
+                                 foam_E=foamE,
                                  yield_strength=yld, target_width=target, out=out, name=name)
 
         def done(res):
@@ -774,7 +780,7 @@ class App:
         self.v2 = dict(case=tk.StringVar(value=self.cfg.get("t2_case", "")), E=tk.StringVar(),
                        yld=tk.StringVar(), target=tk.StringVar(), steps=tk.StringVar(value="20"),
                        mode=tk.StringVar(value="free"), pad_t=tk.StringVar(), pad_c=tk.StringVar(),
-                       hc_off=tk.StringVar())
+                       hc_off=tk.StringVar(), foamE=tk.StringVar())
         self.case = None          # dict：q, cfg, path, frame, surface
         self.result = None
         self.smap = None
@@ -810,6 +816,7 @@ class App:
         self._row(f, 2, "耳墊厚度", self.v2["pad_t"], 8, "mm")
         self._row(f, 3, "壓縮率", self.v2["pad_c"], 8, "%")
         self._row(f, 4, "Hc 扣除", self.v2["hc_off"], 8, "mm")
+        self.ent_foam = self._row(f, 5, "泡棉 E", self.v2["foamE"], 8, "MPa（鎖定時；0 = 點 29）")
         self.btn_compute = ttk.Button(left, text="計算", command=self.compute)
         self.btn_compute.pack(fill="x", pady=6)
 
@@ -898,6 +905,8 @@ class App:
         self.v2["pad_t"].set(f"{q.cup.pad_t:g}")
         self.v2["pad_c"].set(f"{q.cup.pad_comp * 100:g}")
         self.v2["hc_off"].set(f"{q.cup.hc_offset:g}")
+        self.v2["foamE"].set(f"{q.foam_E:g}" if q.pad is not None else "")
+        self.ent_foam.config(state="normal" if q.pad is not None else "disabled")
         pv = frame.to_cad(np.r_[q.cup.pivot, 0.0])
         E0 = self.case["E0"]
         self.lbl_case.config(
@@ -946,6 +955,7 @@ class App:
             pad_t = _float(self.v2["pad_t"].get() or "0", "耳墊厚度")
             pad_c = _float(self.v2["pad_c"].get() or "0", "壓縮率") / 100.0
             hc_off = _float(self.v2["hc_off"].get() or "0", "Hc 扣除")
+            foamE = _float(self.v2["foamE"].get() or "0", "泡棉 E")
         except ValueError as e:
             messagebox.showerror(APP_NAME, str(e))
             return
@@ -954,11 +964,14 @@ class App:
         q.band.yield_strength = yld
         q.cup.locked = self.v2["mode"].get() == "locked"
         q.cup.pad_t, q.cup.pad_comp, q.cup.hc_offset = pad_t, pad_c, hc_off
+        q.foam_E = foamE
         if target <= q.width0 + 0.01:
             messagebox.showerror(APP_NAME, f"目標頭寬必須大於初始頭寬 {q.width0:.1f} mm")
             return
         self.log(f"\n=== 計算：頭寬 {q.width0:.1f} → {target:.1f} mm，{steps} 步，"
-                 f"{'鎖定轉軸' if q.cup.locked else '轉軸可轉'} ===")
+                 f"{'鎖定轉軸' if q.cup.locked else '轉軸可轉'}"
+                 + (f"，平板壓耳墊（{len(q.pad.points)} 點、泡棉 E {q.foam_E:g} MPa）" if q.contact_mode
+                    else "") + " ===")
 
         cup_used = dataclasses.replace(q.cup)
 
@@ -974,6 +987,8 @@ class App:
                    f"Hc {r.hc[-1]:.1f} mm")
             if q.cup.locked:
                 txt += f"\n耳罩角度 {r.cup_angle[-1]:.1f}°（0 = 垂直）"
+            if r.pad_force:
+                txt += f"\n耳墊壓力中心 {r.pressure_center[-1]:.2f}（0 下緣、1 上緣）"
             self.lbl_res.config(text=txt)
             warn = []
             if yld and np.any(np.isfinite(r.band_stress)) and np.nanmax(r.band_stress) > yld:
@@ -1083,7 +1098,7 @@ class App:
             af.plot(r.opening, r.force, "o-", ms=3, color="k", label="目前")
             af.plot([r.opening[k]], [r.force[k]], "o", ms=9, mfc="none", mec="red", mew=2)
         chain = self._is_chain_case()
-        af.set_xlabel("頭寬（耳墊壓縮後）[mm]" if chain else "開口（左右轉軸距離）[mm]")
+        af.set_xlabel("頭寬（左右兩側頭的距離）[mm]" if chain else "開口（左右轉軸距離）[mm]")
         af.set_ylabel("單側夾持力 [N]")
         af.grid(alpha=0.3)
         if r is not None or self.compare:
@@ -1149,6 +1164,13 @@ class App:
             for sgn in (1, -1):
                 ax.plot(sgn * c[[0, 1, 2, 0], 0], c[[0, 1, 2, 0], 1], color=col, lw=lw)
             pts.append(c[:, :2])
+        if r.pad_force:                                   # 耳墊彈簧點：點的大小 ∝ 力
+            Pk, Fk = r.pad_points[k], r.pad_force[k]
+            on = Fk > 1e-6
+            if on.any():
+                sz = 4 + 60 * Fk[on] / Fk.max()
+                for sgn in (1, -1):
+                    ax.scatter(sgn * Pk[on, 0], Pk[on, 1], s=sz, color="C3", zorder=5, lw=0)
         xw = r.width[k] / 2
         yp = r.cup[k][1, 1]
         span = max(30.0, 1.2 * np.ptp(r.cup[k][:, 1]))
