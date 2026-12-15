@@ -82,6 +82,8 @@ class BeamLine:
     EA_factor: float = 1.0
     EI_factor: float = 1.0
     curl_C: float = 0.0          # > 0：平面內 EI × φ(κ) = 1/(1 + C κ²)（斷面捲曲，見 fem3d.curling）
+    elem: dict | None = None     # 逐元素的值（長度 n-1），覆蓋節點平均：A、I_bend、I_lat、J、c、E
+                                 # （Creo AutoSection／Excel 是「每個元素一組 A、I、E」）
 
     @classmethod
     def from_arrays(cls, points, E, nu, *, b=None, h=None, A=None, I_bend=None, I_lat=None,
@@ -107,6 +109,30 @@ class BeamLine:
         return cls(P, A, I_bend, full(I_lat), full(J), c, float(E), float(nu), **kw)
 
     @classmethod
+    def from_elements(cls, points, E, nu, *, A, I_bend, c=None, I_lat=None, J=None, **kw):
+        """逐元素輸入（元素 i 連接點 i → i+1）：A、I_bend、c、E 都可以是長度 n-1 的陣列。
+
+        節點值（只供參考、畫圖）取相鄰元素平均；勁度與應力用逐元素的值。
+        E 為陣列時，BeamLine.E 存平均值（不參與計算）。
+        """
+        P = np.asarray(points, float)
+        if P.shape[1] == 2:
+            P = np.column_stack([P, np.zeros(len(P))])
+        ne = len(P) - 1
+        full = lambda v: np.broadcast_to(np.asarray(v, float), (ne,)).copy()  # noqa: E731
+        A, I_bend = full(A), full(I_bend)
+        I_lat = I_bend.copy() if I_lat is None else full(I_lat)
+        if J is None:
+            h_eq = np.sqrt(12 * I_bend / A)
+            J = rectangle(A / h_eq, h_eq).J
+        c = np.full(ne, np.nan) if c is None else full(c)
+        Ee = full(E)
+        elem = dict(A=A, I_bend=I_bend, I_lat=I_lat, J=full(J), c=c, E=Ee)
+        to_node = lambda v: np.r_[v[0], 0.5 * (v[:-1] + v[1:]), v[-1]]  # noqa: E731
+        return cls(P, to_node(A), to_node(I_bend), to_node(I_lat), to_node(elem["J"]),
+                   to_node(c), float(Ee.mean()), float(nu), elem=elem, **kw)
+
+    @classmethod
     def from_csv(cls, path, E, nu, **kw):
         """讀 CSV（第一列欄位名稱）：x, y[, z] + 斷面欄位 (b, h) 或 (A, I_bend[, I_lat, J, c])。"""
         with open(path, newline="", encoding="utf-8-sig") as f:
@@ -125,17 +151,22 @@ class BeamLine:
         p0 = self.points[0].copy()
         p0[0] = 0.0
         ins = lambda v: np.r_[v[:1], v]  # noqa: E731
+        elem = None if self.elem is None else {k: ins(v) for k, v in self.elem.items()}
         return BeamLine(np.vstack([p0, self.points]), ins(self.A), ins(self.I_bend),
                         ins(self.I_lat), ins(self.J), ins(self.c), self.E, self.nu,
-                        self.yield_strength, self.EA_factor, self.EI_factor, self.curl_C)
+                        self.yield_strength, self.EA_factor, self.EI_factor, self.curl_C, elem)
 
     def element_props(self):
-        """元素（相鄰兩點）的勁度與應力用斷面性質。"""
-        m = lambda v: 0.5 * (v[:-1] + v[1:])  # noqa: E731
-        G = shear_modulus(self.E, self.nu)
-        return dict(EA=self.EA_factor * self.E * m(self.A), GJ=G * m(self.J),
-                    EIy=self.EI_factor * self.E * m(self.I_bend), EIz=self.E * m(self.I_lat),
-                    A=m(self.A), W=m(self.I_bend) / m(self.c))
+        """元素（相鄰兩點）的勁度與應力用斷面性質：有 elem 用逐元素值，否則取兩端節點平均。"""
+        e = self.elem or {}
+        m = lambda k, v: np.asarray(e[k], float) if k in e else 0.5 * (v[:-1] + v[1:])  # noqa: E731
+        ne = len(self.points) - 1
+        E = np.asarray(e["E"], float) if "E" in e else np.full(ne, self.E)
+        A, Ib, Il, J, c = (m("A", self.A), m("I_bend", self.I_bend), m("I_lat", self.I_lat),
+                           m("J", self.J), m("c", self.c))
+        G = shear_modulus(E, self.nu)
+        return dict(EA=self.EA_factor * E * A, GJ=G * J, EIy=self.EI_factor * E * Ib,
+                    EIz=E * Il, A=A, W=Ib / c)
 
 
 # =============================================================================
@@ -303,6 +334,8 @@ class QuickClamp:
             nf_.append(N0)
             shapes.append(self._shape(x, info))
             rots.append(st.rot[:info["nb"], 2].copy())
+        if len(sb) > 1 and np.all(np.isnan(sb[1:])):     # 沒有 c → 不算應力
+            sb[0] = np.nan
         sp = np.array(out["spread"])
         return QuickResult(sp, 2 * (self.hinge[0] + sp), np.array(out["force"]),
                            np.array(out["dy"]), np.array(out["rot"]), np.array(sb),

@@ -156,7 +156,7 @@ def curl_C_from_solid(section, leg, E=2500.0, nu=0.38, size=2.0, verbose=False):
 # 實際網格的校正（半模型，x ≥ 0，對稱面 x = 0）
 # =============================================================================
 def clamp_compliance_solid(X, conn, E, nu, rigid, hinge, top_point, verbose=False):
-    """線性 Tet10：轉軸處「只有水平力」時的柔度 δx/Fx（mm/N）。
+    """線性 Tet10：轉軸處「只有水平力」時的柔度 δx/Fx（mm/N）。E：純量或逐元素陣列。
 
     邊界條件（和 fem3d.quick 的梁模型相同）：
         對稱面 x = 0 的節點：ux = 0；最靠近 top_point 的對稱面節點：uy = 0（排除上下平移）
@@ -170,7 +170,14 @@ def clamp_compliance_solid(X, conn, E, nu, rigid, hinge, top_point, verbose=Fals
 
     t0 = time.time()
     m = Model(X, 3)
-    m.add_group(SolidGroup(conn, "tet10", E, nu))
+    E = np.asarray(E, float)
+    if E.ndim == 0:
+        m.add_group(SolidGroup(conn, "tet10", float(E), nu))
+    else:                                            # 逐元素 E（多零件）：同 E 的元素一組
+        if len(E) != len(conn):
+            raise ValueError(f"E 有 {len(E)} 個值，元素有 {len(conn)} 個")
+        for e in np.unique(E):
+            m.add_group(SolidGroup(conn[E == e], "tet10", float(e), nu))
     sym = np.where(np.abs(X[:, 0]) < 1e-6 * max(np.ptp(X, axis=0).max(), 1.0))[0]
     if len(sym) == 0:
         raise ValueError("網格沒有 x = 0 的對稱面節點：請用半模型（x ≥ 0），對稱面在 x = 0")

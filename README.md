@@ -23,6 +23,19 @@
 
 ## 快速夾持力分析（給 RD）
 
+整條半邊（頭帶鏈 + 耳罩，同 Excel 30 點；建議）：
+
+```bash
+# 步驟 1：Creo AutoSection CSV + STEP（選會變形的零件）→ 校正 C → 輸入檔
+python -m fem3d.prepare_chain examples/data/hdt863/hdt863_closed.csv \
+    --step examples/data/hdt863/HDT863_V0_test2.stp --bodies 0 1 --E 2400 --nu 0.38 \
+    --pad-thickness 15 --pad-compression 16 --target-width 150 --out case/
+# 步驟 2：夾持力、頭寬、Hc、耳罩角度（轉軸可轉 / 鎖定轉軸）
+python -m fem3d.chain case/chain.toml
+```
+
+只有頭帶（從 STEP 自動抽中心線）：
+
 ```bash
 # 步驟 1（每個設計一次）：頭戴 STEP / 網格 / Creo 斷面 → 校正 ㄇ 斷面捲曲常數 C → 輸入檔
 python -m fem3d.prepare 頭戴.stp --mesh-size 1.5 --E 1500 --nu 0.4 \
@@ -80,6 +93,8 @@ fem3d/
   headband.py        中心線 → 梁模型、耳罩撐開邊界條件、解析解
   gmsh_io.py         STEP → 四面體網格
   quick.py           快速夾持力（步驟 2）：中心線梁 + 剛性臂 + 轉軸
+  chain.py           整條半邊（AutoSection 30 點：頭帶鏈 + 耳罩，轉軸可轉 / 鎖定）
+  prepare_chain.py   AutoSection CSV + STEP（逐零件 E、剛體區切面）→ 校正 C → chain 輸入檔
   curling.py         ㄇ、工 斷面 φ(κ) = 1/(1 + Cκ²)
   prepare.py         步驟 1：斷面 + 實體校正 C → 輸入檔
   meshfile.py        讀網格（LS-DYNA .k、STEP、meshio）→ Tet10

@@ -2,12 +2,14 @@
 
     python clamp_gui.py          （或雙擊 start_gui.bat；打包見 build_exe.bat）
 
-分頁 1「建立案例」（每個設計一次，約 1 分鐘）
-    選 STEP → 自動判斷座標（上方向、對稱面）→ 側視圖 → 點選或輸入耳罩轉軸（CAD 座標）
-    → 材料 → 「校正」：fem3d.prepare（抽斷面、線性 Tet10 校正 C）→ 案例資料夾（TOML + CSV + 外表面）
+分頁 1「建立案例」（每個設計一次，幾分鐘）
+  模型 A：AutoSection CSV + STEP（整條半邊：頭帶鏈 + 耳罩，同 Excel 30 點；建議）
+    選 CSV（Creo 參數匯出）→ 選 STEP → 勾會變形的零件、各零件 E → 逐元素 E（同 Excel）
+    → 耳罩模式（轉軸可轉 / 鎖定轉軸）、耳墊厚度、壓縮率 → 「校正」：fem3d.prepare_chain
+  模型 B：只有 STEP（自動抽頭帶中心線；耳罩轉軸自己點選）→ fem3d.prepare
 分頁 2「夾持力」（日常使用，幾秒）
-    開啟案例 → 可改 E、σy、目標開口 → 「計算」：fem3d.quick
-    → 夾持力–開口曲線、變形後的樣子（拉桿選撐開量）、3D 實體、匯出 CSV / PNG / STL、多案例比較
+    開啟案例 → 可改 E（倍率）、σy、目標頭寬 / 開口、耳罩模式 → 「計算」：fem3d.chain / fem3d.quick
+    → 夾持力曲線、Hc、耳罩角度、變形後的樣子（拉桿選步數）、3D 實體（含耳罩）、匯出 CSV / PNG / STL、比較
 
 座標：介面上輸入、顯示的都是 CAD 座標；內部換成模型座標（X 左右、Y 上、Z 前後，fem3d.cadframe）。
 計算在背景執行緒執行（視窗不會卡住），輸出訊息顯示在下方記錄區。
@@ -16,6 +18,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 import logging
@@ -45,7 +48,7 @@ from fem3d.cadframe import CadFrame, detect_frame  # noqa: E402
 from fem3d.quick import GF, load_case  # noqa: E402
 from fem3d.surface import SurfaceMap, load_surface, mirror, write_stl  # noqa: E402
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 APP_NAME = "頭戴夾持力快速評估"
 
 matplotlib.rcParams["font.sans-serif"] = ["Microsoft JhengHei", "Microsoft YaHei", "Noto Sans CJK TC",
@@ -227,28 +230,44 @@ class App:
     # ==================================================================
     def _build_tab1(self):
         c = self.cfg
-        keys = dict(step="", up="z", x0="", E="1500", nu="0.4", yld="", hx="", hu="",
-                    size="1.5", rx="", ru="", outdir="", name="headband")
+        keys = dict(src="chain", csv="", step="", up="z", x0="", E="2400", nu="0.38", yld="",
+                    hx="", hu="", size="1.5", rx="", ru="", rlen="0", outdir="", name="headband",
+                    cupmode="free", pad_t="0", pad_c="16", hc_off="0")
         self.v1 = {k: tk.StringVar(value=c.get("t1_" + k, d)) for k, d in keys.items()}
         for k in ("hx", "hu", "rx", "ru", "x0"):        # 換了模型不沿用
             self.v1[k].set("")
         self.frame1 = None
         self.preview = None
         self.pick = None
+        self.sections = None      # ChainSections（AutoSection CSV）
+        self.body_rows = []       # [{name, use, E（空白 = 同材料 E）}]
+        self.elem_E = None        # 逐元素 E（None = 全部 = 材料 E）
 
         left = scrollable(self.tab1)
         right = ttk.Frame(self.tab1)
         right.pack(side="left", fill="both", expand=True)
+        fr = self.frames1 = {}
 
-        f = ttk.LabelFrame(left, text="頭戴 STEP", padding=4)
-        f.pack(fill="x", pady=3)
+        f = fr["src"] = ttk.LabelFrame(left, text="模型", padding=4)
+        ttk.Radiobutton(f, text="AutoSection CSV + STEP（整條半邊，同 Excel）", value="chain",
+                        variable=self.v1["src"], command=self._src_changed).grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(f, text="只有 STEP（自動抽頭帶中心線）", value="step",
+                        variable=self.v1["src"], command=self._src_changed).grid(row=1, column=0, sticky="w")
+
+        f = fr["csv"] = ttk.LabelFrame(left, text="Creo AutoSection CSV（參數匯出）", padding=4)
+        ttk.Entry(f, textvariable=self.v1["csv"], width=34).grid(row=0, column=0, columnspan=2)
+        ttk.Button(f, text="選擇…", command=self.choose_csv).grid(row=0, column=2, padx=3)
+        self.lbl_csv = ttk.Label(f, text="點 1～27 頭帶鏈、28 轉軸、29/30 耳墊（同 Excel）",
+                                 foreground="gray", justify="left")
+        self.lbl_csv.grid(row=1, column=0, columnspan=3, sticky="w")
+
+        f = fr["step"] = ttk.LabelFrame(left, text="STEP", padding=4)
         ttk.Entry(f, textvariable=self.v1["step"], width=34).grid(row=0, column=0, columnspan=2)
         ttk.Button(f, text="選擇…", command=self.choose_step).grid(row=0, column=2, padx=3)
-        ttk.Label(f, text="頭戴本體即可（完整或右半邊）；\n有破面時會列出位置並標在圖上",
+        ttk.Label(f, text="完整或右半邊；有破面時會列出位置並標在圖上",
                   foreground="gray").grid(row=1, column=0, columnspan=3, sticky="w")
 
-        f = ttk.LabelFrame(left, text="座標（自動判斷，可修改）", padding=4)
-        f.pack(fill="x", pady=3)
+        f = fr["coord"] = ttk.LabelFrame(left, text="座標（自動判斷，可修改）", padding=4)
         ttk.Label(f, text="上方向").grid(row=0, column=0, sticky="w", padx=4)
         cb = ttk.Combobox(f, textvariable=self.v1["up"], values=["y", "z"], width=4, state="readonly")
         cb.grid(row=0, column=1, sticky="w", padx=4)
@@ -258,14 +277,37 @@ class App:
         self.lbl_model = ttk.Label(f, text="", foreground="gray")
         self.lbl_model.grid(row=2, column=0, columnspan=3, sticky="w")
 
-        f = ttk.LabelFrame(left, text="材料", padding=4)
-        f.pack(fill="x", pady=3)
+        f = fr["mat"] = ttk.LabelFrame(left, text="材料", padding=4)
         self._row(f, 0, "楊氏係數 E", self.v1["E"], 10, "MPa")
         self._row(f, 1, "蒲松比 ν", self.v1["nu"], 10)
         self._row(f, 2, "降伏強度 σy", self.v1["yld"], 10, "MPa（可空白）")
+        self.mat_chain = ttk.Frame(f)
+        self.mat_chain.grid(row=3, column=0, columnspan=3, sticky="w")
+        ttk.Button(self.mat_chain, text="逐元素 E…", command=self.edit_elem_E).pack(side="left", padx=4)
+        self.lbl_elemE = ttk.Label(self.mat_chain, text="全部 = 材料 E", foreground="gray")
+        self.lbl_elemE.pack(side="left")
 
-        f = ttk.LabelFrame(left, text="耳罩轉軸（CAD 座標）", padding=4)
-        f.pack(fill="x", pady=3)
+        f = fr["bodies"] = ttk.LabelFrame(left, text="STEP 零件（✓ = 會變形，用來校正）", padding=4)
+        self.tree_b = ttk.Treeview(f, columns=("use", "name", "E"), show="headings", height=5)
+        for col, txt, w in (("use", "用", 30), ("name", "零件", 170), ("E", "E [MPa]", 70)):
+            self.tree_b.heading(col, text=txt)
+            self.tree_b.column(col, width=w, anchor="w" if col == "name" else "center")
+        self.tree_b.grid(row=0, column=0, sticky="we")
+        self.tree_b.bind("<Button-1>", self._body_click)
+        self.tree_b.bind("<Double-1>", self._body_dclick)
+        ttk.Label(f, text="點「用」切換；雙擊 E 修改（空白 = 材料 E）\n耳殼、耳墊不要勾：當剛體，只畫外觀",
+                  foreground="gray", justify="left").grid(row=1, column=0, sticky="w")
+
+        f = fr["cup"] = ttk.LabelFrame(left, text="耳罩", padding=4)
+        ttk.Radiobutton(f, text="轉軸可轉（同 LS-DYNA）", value="free",
+                        variable=self.v1["cupmode"]).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Radiobutton(f, text="鎖定轉軸（同 Excel「鎖定旋角」）", value="locked",
+                        variable=self.v1["cupmode"]).grid(row=1, column=0, columnspan=3, sticky="w")
+        self._row(f, 2, "耳墊厚度", self.v1["pad_t"], 8, "mm")
+        self._row(f, 3, "壓縮率", self.v1["pad_c"], 8, "%（常用 16）")
+        self._row(f, 4, "Hc 扣除", self.v1["hc_off"], 8, "mm（點 1 到頭戴底部）")
+
+        f = fr["hinge"] = ttk.LabelFrame(left, text="耳罩轉軸（CAD 座標）", padding=4)
         self._row(f, 0, "X", self.v1["hx"], 10, "mm")
         self.lbl_hu = ttk.Label(f, text="Z")
         self.lbl_hu.grid(row=1, column=0, sticky="w", padx=4)
@@ -274,26 +316,30 @@ class App:
         ttk.Button(f, text="在圖上點選", command=lambda: self.start_pick("hinge")).grid(
             row=2, column=0, columnspan=3, sticky="w", padx=4, pady=2)
 
-        f = ttk.LabelFrame(left, text="進階（一般不用改）", padding=4)
-        f.pack(fill="x", pady=3)
+        f = fr["adv"] = ttk.LabelFrame(left, text="進階（一般不用改）", padding=4)
         self._row(f, 0, "網格尺寸", self.v1["size"], 8, "mm（≤ 最薄處厚度）")
-        ttk.Label(f, text="剛體區起點（空白 = 頭戴末端）").grid(row=1, column=0, columnspan=3, sticky="w",
-                                                         padx=4)
-        self._row(f, 2, "X", self.v1["rx"], 10, "mm")
-        self.lbl_ru = ttk.Label(f, text="Z")
-        self.lbl_ru.grid(row=3, column=0, sticky="w", padx=4)
-        ttk.Entry(f, textvariable=self.v1["ru"], width=12).grid(row=3, column=1, sticky="w", padx=4)
-        ttk.Button(f, text="在圖上點選", command=lambda: self.start_pick("rigid")).grid(
-            row=4, column=0, sticky="w", padx=4)
-        ttk.Button(f, text="清除", command=self.clear_rigid).grid(row=4, column=1, sticky="w")
+        self.adv_chain = ttk.Frame(f)
+        self.adv_chain.grid(row=1, column=0, columnspan=3, sticky="w")
+        self._row(self.adv_chain, 0, "剛體區長度", self.v1["rlen"], 8, "mm（鏈末端往回；0 = 末端）")
+        self.adv_step = ttk.Frame(f)
+        self.adv_step.grid(row=2, column=0, columnspan=3, sticky="w")
+        ttk.Label(self.adv_step, text="剛體區起點（空白 = 頭戴末端）").grid(row=0, column=0, columnspan=3,
+                                                                     sticky="w", padx=4)
+        self._row(self.adv_step, 1, "X", self.v1["rx"], 10, "mm")
+        self.lbl_ru = ttk.Label(self.adv_step, text="Z")
+        self.lbl_ru.grid(row=2, column=0, sticky="w", padx=4)
+        ttk.Entry(self.adv_step, textvariable=self.v1["ru"], width=12).grid(row=2, column=1, sticky="w",
+                                                                          padx=4)
+        ttk.Button(self.adv_step, text="在圖上點選", command=lambda: self.start_pick("rigid")).grid(
+            row=3, column=0, sticky="w", padx=4)
+        ttk.Button(self.adv_step, text="清除", command=self.clear_rigid).grid(row=3, column=1, sticky="w")
 
-        f = ttk.LabelFrame(left, text="輸出", padding=4)
-        f.pack(fill="x", pady=3)
+        f = fr["out"] = ttk.LabelFrame(left, text="輸出", padding=4)
         ttk.Entry(f, textvariable=self.v1["outdir"], width=34).grid(row=0, column=0, columnspan=2)
         ttk.Button(f, text="資料夾…", command=self.choose_outdir).grid(row=0, column=2, padx=3)
         self._row(f, 1, "案例名稱", self.v1["name"], 16)
 
-        ttk.Button(left, text="校正（建立案例）", command=self.calibrate).pack(fill="x", pady=8)
+        fr["go"] = ttk.Button(left, text="校正（建立案例）", command=self.calibrate)
 
         self.fig1 = Figure(figsize=(6, 5))
         self.ax1 = self.fig1.add_subplot(111)
@@ -303,7 +349,149 @@ class App:
         self.canvas1.mpl_connect("button_press_event", self.on_click)
         for k in ("hx", "hu", "rx", "ru"):
             self.v1[k].trace_add("write", lambda *a: self.root.after_idle(self.draw_preview))
+        self.v1["E"].trace_add("write", lambda *a: self.root.after_idle(self._refresh_bodies))
+        self._src_changed()
+        if self.v1["csv"].get() and Path(self.v1["csv"].get()).exists():
+            self.load_csv(quiet=True)
+
+    def _is_chain(self):
+        return self.v1["src"].get() == "chain"
+
+    def _src_changed(self):
+        chain = self._is_chain()
+        order = (["src", "csv", "step", "coord", "mat", "bodies", "cup", "adv", "out", "go"] if chain
+                 else ["src", "step", "coord", "mat", "hinge", "adv", "out", "go"])
+        for w in self.frames1.values():
+            w.pack_forget()
+        for k in order:
+            self.frames1[k].pack(fill="x", pady=8 if k == "go" else 3)
+        for w, on in ((self.mat_chain, chain), (self.adv_chain, chain), (self.adv_step, not chain)):
+            w.grid() if on else w.grid_remove()
         self.draw_preview()
+
+    # ------------------------------------------------------------------
+    def choose_csv(self):
+        p = filedialog.askopenfilename(title="選擇 AutoSection CSV", filetypes=[("CSV", "*.csv"),
+                                                                              ("全部", "*.*")],
+                                       initialdir=self.cfg.get("dir_csv") or self.cfg.get("dir_step"))
+        if not p:
+            return
+        self.cfg["dir_csv"] = str(Path(p).parent)
+        self.v1["csv"].set(p)
+        if not self.v1["outdir"].get():
+            self.v1["outdir"].set(str(Path(p).parent / (Path(p).stem + "_case")))
+        self.elem_E = None
+        self.load_csv()
+
+    def load_csv(self, quiet=False):
+        from fem3d.chain import ChainSections
+
+        path = self.v1["csv"].get()
+        try:
+            self.sections = ChainSections.from_csv(path)
+        except (ValueError, OSError) as e:
+            self.sections = None
+            if not quiet:
+                messagebox.showerror(APP_NAME, f"讀不到 AutoSection CSV：\n{e}")
+            return
+        s = self.sections
+        n = len(s.points)
+        if self.elem_E is not None and len(self.elem_E) != s.n_flex:
+            self.elem_E = None
+        self._refresh_elemE()
+        self.lbl_csv.config(text=f"{n} 點、{s.n_flex} 個可變形元素（點 1～{s.n_flex + 1}）\n"
+                                 f"轉軸 = 點 {n - 2}、耳墊 = 點 {n - 1}、{n}；點 1 的 X = {s.x_shift:.3f}")
+        self.v1["x0"].set(f"{s.x_shift:.4f}")         # 對稱面 = 點 1（同 Excel）
+        self._frame_changed()
+        if not quiet:
+            self.log(f"AutoSection：{Path(path).name}，{n} 點、{s.n_flex} 個可變形元素")
+        self._check_align()
+
+    def _check_align(self):
+        """CSV 的點和 STEP 預覽點（側視投影）的距離：太遠 → 座標系可能不一致。"""
+        if self.sections is None or self.preview is None or len(self.preview["points"]) == 0:
+            return
+        from scipy.spatial import cKDTree
+
+        iu = 1 if self.v1["up"].get() == "y" else 2
+        P = self.preview["points"]
+        s = self.sections
+        Q = s.points[:s.n_flex + 1] + [s.x_shift, 0.0]
+        d, _ = cKDTree(P[:, [0, iu]]).query(Q)
+        if np.median(d) > 10.0:
+            self.log(f"注意：AutoSection 的點離 STEP 很遠（中位數 {np.median(d):.1f} mm）："
+                     "請確認 Creo 匯出 CSV 與 STEP 用同一個座標系、上方向是否正確")
+
+    def _refresh_elemE(self):
+        if self.elem_E is None:
+            self.lbl_elemE.config(text="全部 = 材料 E")
+        else:
+            v = np.asarray(self.elem_E)
+            self.lbl_elemE.config(text=f"逐元素：{v.min():g}～{v.max():g} MPa")
+
+    def edit_elem_E(self):
+        if self.sections is None:
+            messagebox.showinfo(APP_NAME, "請先選 AutoSection CSV")
+            return
+        try:
+            E = _float(self.v1["E"].get(), "楊氏係數 E")
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+        cur = np.full(self.sections.n_flex, E) if self.elem_E is None else np.array(self.elem_E)
+        ElemEDialog(self.root, self.sections, cur, E, self._set_elem_E)
+
+    def _set_elem_E(self, v):
+        try:
+            E = float(self.v1["E"].get())
+        except ValueError:
+            E = None
+        self.elem_E = None if v is None or (E is not None and np.allclose(v, E)) else list(v)
+        self._refresh_elemE()
+
+    def _default_use(self, name):
+        import re
+
+        return re.search(r"CUP|CUSHION|PAD|EAR|SPEAKER|MESH", name, re.I) is None
+
+    def _refresh_bodies(self):
+        if not hasattr(self, "tree_b"):
+            return
+        self.tree_b.delete(*self.tree_b.get_children())
+        for i, r in enumerate(self.body_rows):
+            self.tree_b.insert("", "end", iid=str(i), values=("✓" if r["use"] else "", r["name"],
+                                                              r["E"] or f"({self.v1['E'].get()})"))
+
+    def _body_click(self, ev):
+        if self.tree_b.identify_column(ev.x) != "#1":
+            return
+        row = self.tree_b.identify_row(ev.y)
+        if row:
+            r = self.body_rows[int(row)]
+            r["use"] = not r["use"]
+            self._refresh_bodies()
+
+    def _body_dclick(self, ev):
+        from tkinter import simpledialog
+
+        row = self.tree_b.identify_row(ev.y)
+        if not row or self.tree_b.identify_column(ev.x) != "#3":
+            return
+        r = self.body_rows[int(row)]
+        v = simpledialog.askstring(APP_NAME, f"{r['name']} 的 E [MPa]（空白 = 材料 E）",
+                                   initialvalue=r["E"], parent=self.root)
+        if v is None:
+            return
+        v = v.strip()
+        if v:
+            try:
+                if float(v) <= 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror(APP_NAME, "E 必須是正數")
+                return
+        r["E"] = v
+        self._refresh_bodies()
 
     # ------------------------------------------------------------------
     def choose_step(self):
@@ -340,8 +528,20 @@ class App:
                 messagebox.showwarning(APP_NAME, str(e))
                 fr = CadFrame("y", float(pv["bbox"][0]), True)
             self.v1["up"].set(fr.up)
-            self.v1["x0"].set(f"{fr.x0:.3f}")
+            if self.sections is not None and self._is_chain():
+                fr = CadFrame(fr.up, self.sections.x_shift, fr.half)   # 對稱面 = CSV 點 1
+            self.v1["x0"].set(f"{fr.x0:.4f}")
             self._frame_changed()
+            self.body_rows = [dict(name=b["name"], use=self._default_use(b["name"]), E="")
+                              for b in pv.get("bodies", [])]
+            if self.body_rows and not any(r["use"] for r in self.body_rows):
+                for r in self.body_rows:
+                    r["use"] = True
+            self._refresh_bodies()
+            if len(self.body_rows) > 1:
+                self.log("零件：" + "、".join(("✓" if r["use"] else "✗") + r["name"]
+                                              for r in self.body_rows))
+            self._check_align()
             b = pv["bbox"]
             self.log(f"範圍 X {b[0]:.1f}～{b[3]:.1f}、Y {b[1]:.1f}～{b[4]:.1f}、Z {b[2]:.1f}～{b[5]:.1f} mm；"
                      f"{'完整頭戴' if not fr.half else '右半邊'}，上方向 {fr.up.upper()}，"
@@ -400,12 +600,13 @@ class App:
         ax = self.ax1
         ax.clear()
         ax.set_title("側視圖（CAD 座標）　點選位置：先按左邊「在圖上點選」", fontsize=9)
-        if self.preview is None:
+        has_chain = self.sections is not None and self._is_chain()
+        if self.preview is None and not has_chain:
             ax.text(0.5, 0.5, "選擇 STEP 後顯示", ha="center", va="center", transform=ax.transAxes)
             self.canvas1.draw_idle()
             return
         iu = 1 if self.v1["up"].get() == "y" else 2
-        P = self.preview["points"]
+        P = self.preview["points"] if self.preview is not None else np.zeros((0, 3))
         ax.plot(P[:, 0], P[:, iu], ".", ms=1, color="0.55")
         try:
             x0 = float(self.v1["x0"].get())
@@ -419,7 +620,18 @@ class App:
                 continue
             ax.plot([x], [u], "o", color=col, ms=8, mfc="none", mew=2)
             ax.annotate(lab, (x, u), xytext=(6, 6), textcoords="offset points", color=col)
-        err = self.preview.get("error")
+        if has_chain:
+            sp = self.sections.points + [self.sections.x_shift, 0.0]
+            k = self.sections.n_flex + 1
+            ax.plot(sp[:k, 0], sp[:k, 1], "o-", color="C0", ms=3, lw=1.2, label="頭帶鏈（點 1～%d）" % k)
+            ax.plot(sp[k - 1:, 0], sp[k - 1:, 1], "s--", color="C1", ms=4, lw=1, label="耳罩（剛體）")
+            n = len(sp)
+            for i, lab in ((0, "1"), (k - 1, str(k)), (n - 3, f"{n - 2} 轉軸"), (n - 2, f"{n - 1} 耳墊"),
+                           (n - 1, str(n))):
+                ax.annotate(lab, sp[i], xytext=(4, 4), textcoords="offset points", fontsize=7,
+                            color="C1" if i >= k else "C0")
+            ax.legend(fontsize=7, loc="best")
+        err = self.preview.get("error") if self.preview is not None else None
         if err is not None:
             for b in err.boxes:
                 w, h = b[3] - b[0], b[3 + iu] - b[iu]
@@ -434,10 +646,84 @@ class App:
         self.canvas1.draw_idle()
 
     # ------------------------------------------------------------------
-    def calibrate(self):
+    def _cad_error(self, e):
+        """背景工作的 CadError：列位置、標在圖上；回傳 True = 已處理。"""
         from fem3d.gmsh_io import CadError
+
+        if not isinstance(e, CadError):
+            return False
+        self.log("\n[CAD 幾何問題]\n" + str(e))
+        if self.preview is not None:
+            self.preview["error"] = e
+            self.draw_preview()
+        messagebox.showwarning(APP_NAME, "STEP 幾何有問題，位置已列在記錄區並標在圖上。")
+        return True
+
+    def _calibrate_chain(self):
+        from fem3d.chain import chain_from_sections
+        from fem3d.prepare_chain import prepare_chain
+
+        try:
+            if self.sections is None:
+                raise ValueError("請選擇 AutoSection CSV")
+            csv_path = self.v1["csv"].get()
+            step = self.v1["step"].get().strip() or None
+            if step is not None and not Path(step).exists():
+                raise ValueError(f"找不到 STEP：{step}")
+            E = _float(self.v1["E"].get(), "楊氏係數 E")
+            nu = _float(self.v1["nu"].get(), "蒲松比 ν")
+            yld = _float(self.v1["yld"].get(), "降伏強度", required=False)
+            size = _float(self.v1["size"].get(), "網格尺寸")
+            rlen = _float(self.v1["rlen"].get() or "0", "剛體區長度")
+            pad_t = _float(self.v1["pad_t"].get() or "0", "耳墊厚度")
+            pad_c = _float(self.v1["pad_c"].get() or "0", "壓縮率") / 100.0
+            hc_off = _float(self.v1["hc_off"].get() or "0", "Hc 扣除")
+            up = self.v1["up"].get()
+            used = [i for i, r in enumerate(self.body_rows) if r["use"]]
+            if step is not None and self.body_rows and not used:
+                raise ValueError("請至少勾一個會變形的零件")
+            body_E = [float(self.body_rows[i]["E"]) if self.body_rows[i]["E"] else E for i in used]
+            elemE = np.array(self.elem_E) if self.elem_E is not None else E
+            out = Path(self.v1["outdir"].get().strip() or Path(csv_path).parent / "case")
+            name = self.v1["name"].get().strip() or "headband"
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+        if step is None and not messagebox.askyesno(
+                APP_NAME, "沒有 STEP：只用梁理論（同 Excel）。\nㄇ、工字等非平面頭帶會高估夾持力。\n要繼續嗎？"):
+            return
+        locked = self.v1["cupmode"].get() == "locked"
+        q0 = chain_from_sections(self.sections, elemE, nu, locked=locked, pad_t=pad_t, pad_comp=pad_c)
+        target = float(round(max(150.0, q0.width0 + 20.0)))
+        self.log(f"\n=== 校正：{Path(csv_path).name}" + (f" + {Path(step).name}（約 2～5 分鐘）" if step else "")
+                 + " ===")
+        self.log(f"初始頭寬 {q0.width0:.1f} mm；耳罩：{'鎖定轉軸' if locked else '轉軸可轉'}")
+
+        def job():
+            return prepare_chain(csv_path, elemE, nu, step=step, bodies=used or None,
+                                 body_E=body_E or None, mesh_size=size, up=up, rigid_len=rlen,
+                                 locked=locked, pad_t=pad_t, pad_comp=pad_c, hc_offset=hc_off,
+                                 yield_strength=yld, target_width=target, out=out, name=name)
+
+        def done(res):
+            if res["compliance"]:
+                ratio = res["compliance"] / res["beam_compliance"]
+                self.log(f"梁理論高估勁度 {ratio:.2f} 倍（≈ 1：斷面幾乎不變形；越大 ㄇ 效應越強）")
+            self.log(f"完成：{res['toml']}")
+            self._store_settings()
+            save_settings(self.cfg)
+            self.v2["case"].set(str(res["toml"]))
+            self.open_case(str(res["toml"]))
+            self.nb.select(self.tab2)
+
+        self.worker.run(job, done, self._cad_error)
+
+    def calibrate(self):
         from fem3d.prepare import prepare
 
+        if self._is_chain():
+            self._calibrate_chain()
+            return
         try:
             step = self.v1["step"].get()
             if not step or not Path(step).exists():
@@ -479,24 +765,16 @@ class App:
             self.open_case(str(res["toml"]))
             self.nb.select(self.tab2)
 
-        def error(e):
-            if isinstance(e, CadError):
-                self.log("\n[CAD 幾何問題]\n" + str(e))
-                if self.preview is not None:
-                    self.preview["error"] = e
-                    self.draw_preview()
-                messagebox.showwarning(APP_NAME, "STEP 幾何有問題，位置已列在記錄區並標在圖上。")
-                return True
-            return False
-
-        self.worker.run(job, done, error)
+        self.worker.run(job, done, self._cad_error)
 
     # ==================================================================
     # 分頁 2：夾持力
     # ==================================================================
     def _build_tab2(self):
         self.v2 = dict(case=tk.StringVar(value=self.cfg.get("t2_case", "")), E=tk.StringVar(),
-                       yld=tk.StringVar(), target=tk.StringVar(), steps=tk.StringVar(value="20"))
+                       yld=tk.StringVar(), target=tk.StringVar(), steps=tk.StringVar(value="20"),
+                       mode=tk.StringVar(value="free"), pad_t=tk.StringVar(), pad_c=tk.StringVar(),
+                       hc_off=tk.StringVar())
         self.case = None          # dict：q, cfg, path, frame, surface
         self.result = None
         self.smap = None
@@ -515,11 +793,25 @@ class App:
 
         f = ttk.LabelFrame(left, text="條件", padding=4)
         f.pack(fill="x", pady=3)
-        self._row(f, 0, "楊氏係數 E", self.v2["E"], 10, "MPa")
-        self._row(f, 1, "降伏強度 σy", self.v2["yld"], 10, "MPa（可空白）")
-        self._row(f, 2, "目標開口", self.v2["target"], 10, "mm（左右轉軸距離）")
-        self._row(f, 3, "步數", self.v2["steps"], 10)
-        ttk.Button(left, text="計算", command=self.compute).pack(fill="x", pady=6)
+        self.lbl2 = {}
+        for r, (k, unit) in enumerate((("E", "MPa"), ("yld", "MPa（可空白）"), ("target", "mm"),
+                                       ("steps", ""))):
+            self.lbl2[k] = ttk.Label(f, text="")
+            self.lbl2[k].grid(row=r, column=0, sticky="w", padx=4, pady=2)
+            ttk.Entry(f, textvariable=self.v2[k], width=10).grid(row=r, column=1, sticky="w", padx=4)
+            self.lbl2[k + "_u"] = ttk.Label(f, text=unit)
+            self.lbl2[k + "_u"].grid(row=r, column=2, sticky="w")
+        self._labels2(chain=False)
+        f = self.f2_chain = ttk.LabelFrame(left, text="耳罩", padding=4)
+        ttk.Radiobutton(f, text="轉軸可轉（同 LS-DYNA）", value="free",
+                        variable=self.v2["mode"]).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Radiobutton(f, text="鎖定轉軸（同 Excel「鎖定旋角」）", value="locked",
+                        variable=self.v2["mode"]).grid(row=1, column=0, columnspan=3, sticky="w")
+        self._row(f, 2, "耳墊厚度", self.v2["pad_t"], 8, "mm")
+        self._row(f, 3, "壓縮率", self.v2["pad_c"], 8, "%")
+        self._row(f, 4, "Hc 扣除", self.v2["hc_off"], 8, "mm")
+        self.btn_compute = ttk.Button(left, text="計算", command=self.compute)
+        self.btn_compute.pack(fill="x", pady=6)
 
         self.lbl_res = ttk.Label(left, text="", justify="left", font=("", 10, "bold"))
         self.lbl_res.pack(fill="x", pady=3)
@@ -571,15 +863,67 @@ class App:
             self.v2["case"].set(p)
             self.open_case(p)
 
+    def _labels2(self, chain):
+        self.lbl2["E"].config(text="E 倍率" if chain else "楊氏係數 E")
+        self.lbl2["E_u"].config(text="（× 案例的逐元素 E）" if chain else "MPa")
+        self.lbl2["yld"].config(text="降伏強度 σy")
+        self.lbl2["target"].config(text="目標頭寬" if chain else "目標開口")
+        self.lbl2["target_u"].config(text="mm（耳墊壓縮後）" if chain else "mm（左右轉軸距離）")
+        self.lbl2["steps"].config(text="步數")
+
+    def _is_chain_case(self):
+        return self.case is not None and self.case.get("kind") == "chain"
+
+    def _open_chain_case(self, path, cfg):
+        from fem3d.chain import load_chain_case
+
+        q, width, steps = load_chain_case(path)
+        cad = cfg.get("cad", {})
+        frame = CadFrame(cad.get("up", "z"), float(cad.get("x0", 0.0)))
+        ch, cp = cfg["chain"], cfg.get("earcup", {})
+
+        def surf(name):
+            return load_surface(path.parent / name) if name and (path.parent / name).exists() else None
+
+        surface, cup_surface = surf(ch.get("surface")), surf(cp.get("surface"))
+        self.case = dict(kind="chain", q=q, cfg=cfg, path=path, frame=frame, surface=surface,
+                         cup_surface=cup_surface, E0=q.band.elem["E"].copy())
+        self._labels2(chain=True)
+        self.f2_chain.pack(fill="x", pady=3, before=self.btn_compute)
+        self.v2["E"].set("1")
+        self.v2["yld"].set(f"{ch['yield']:g}" if ch.get("yield") else "")
+        self.v2["target"].set(f"{width:g}")
+        self.v2["steps"].set(str(steps))
+        self.v2["mode"].set("locked" if q.cup.locked else "free")
+        self.v2["pad_t"].set(f"{q.cup.pad_t:g}")
+        self.v2["pad_c"].set(f"{q.cup.pad_comp * 100:g}")
+        self.v2["hc_off"].set(f"{q.cup.hc_offset:g}")
+        pv = frame.to_cad(np.r_[q.cup.pivot, 0.0])
+        E0 = self.case["E0"]
+        self.lbl_case.config(
+            text=f"{path.parent.name}/{path.name}\n整條半邊（AutoSection）：初始頭寬 {q.width0:.1f} mm\n"
+                 f"轉軸 CAD ({pv[0]:.1f}, {pv[1]:.1f}, {pv[2]:.1f})；E {E0.min():g}～{E0.max():g} MPa\n"
+                 f"C = {ch.get('curl_C', 0):g}；{'有' if surface else '無'}實體外表面"
+                 f"{'、耳罩外觀' if cup_surface else ''}")
+        self.result, self.smap = None, None
+        self.log(f"開啟案例：{path}")
+        self.draw_result()
+
     def open_case(self, path):
         path = Path(path)
         cfg = tomllib.loads(path.read_text(encoding="utf-8"))
+        if "chain" in cfg:
+            self._open_chain_case(path, cfg)
+            return
+        self._labels2(chain=False)
+        self.f2_chain.pack_forget()
         q, spread, steps = load_case(path)
         cad = cfg.get("cad", {})
         frame = CadFrame(cad.get("up", "y"), float(cad.get("x0", 0.0)))
         surf = cfg["headband"].get("surface")
         surface = load_surface(path.parent / surf) if surf and (path.parent / surf).exists() else None
-        self.case = dict(q=q, cfg=cfg, path=path, frame=frame, surface=surface)
+        self.case = dict(kind="band", q=q, cfg=cfg, path=path, frame=frame, surface=surface,
+                         cup_surface=None)
         hb = cfg["headband"]
         self.v2["E"].set(f"{hb['E']:g}")
         self.v2["yld"].set(f"{hb['yield']:g}" if hb.get("yield") else "")
@@ -593,9 +937,60 @@ class App:
         self.log(f"開啟案例：{path}")
         self.draw_result()
 
+    def _compute_chain(self):
+        try:
+            scale = _float(self.v2["E"].get(), "E 倍率")
+            yld = _float(self.v2["yld"].get(), "降伏強度", required=False)
+            target = _float(self.v2["target"].get(), "目標頭寬")
+            steps = int(_float(self.v2["steps"].get(), "步數"))
+            pad_t = _float(self.v2["pad_t"].get() or "0", "耳墊厚度")
+            pad_c = _float(self.v2["pad_c"].get() or "0", "壓縮率") / 100.0
+            hc_off = _float(self.v2["hc_off"].get() or "0", "Hc 扣除")
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+        q = self.case["q"]
+        q.band.elem["E"] = self.case["E0"] * scale
+        q.band.yield_strength = yld
+        q.cup.locked = self.v2["mode"].get() == "locked"
+        q.cup.pad_t, q.cup.pad_comp, q.cup.hc_offset = pad_t, pad_c, hc_off
+        if target <= q.width0 + 0.01:
+            messagebox.showerror(APP_NAME, f"目標頭寬必須大於初始頭寬 {q.width0:.1f} mm")
+            return
+        self.log(f"\n=== 計算：頭寬 {q.width0:.1f} → {target:.1f} mm，{steps} 步，"
+                 f"{'鎖定轉軸' if q.cup.locked else '轉軸可轉'} ===")
+
+        cup_used = dataclasses.replace(q.cup)
+
+        def done(r):
+            self.result = r
+            self.case["cup_res"] = cup_used
+            self.smap = None
+            self.log(r.table())
+            self.scale.config(to=len(r.force) - 1)
+            self.scale.set(len(r.force) - 1)
+            F = r.force[-1]
+            txt = (f"頭寬 {r.width[-1]:.1f} mm\n夾持力 {F:.3f} N（{F / GF:.0f} gf）\n"
+                   f"Hc {r.hc[-1]:.1f} mm")
+            if q.cup.locked:
+                txt += f"\n耳罩角度 {r.cup_angle[-1]:.1f}°（0 = 垂直）"
+            self.lbl_res.config(text=txt)
+            warn = []
+            if yld and np.any(np.isfinite(r.band_stress)) and np.nanmax(r.band_stress) > yld:
+                k = int(np.argmax(r.band_stress > yld))
+                warn.append(f"頭寬 {r.width[k]:.1f} mm 起應力超過降伏（{np.nanmax(r.band_stress):.0f} > "
+                            f"{yld:g} MPa）：實際夾持力會比較低")
+            self.lbl_warn.config(text="\n".join(warn))
+            self.draw_result()
+
+        self.worker.run(lambda: q.run(target, n_steps=steps), done)
+
     def compute(self):
         if self.case is None:
             messagebox.showinfo(APP_NAME, "請先開啟案例")
+            return
+        if self._is_chain_case():
+            self._compute_chain()
             return
         try:
             E = _float(self.v2["E"].get(), "楊氏係數 E")
@@ -625,7 +1020,7 @@ class App:
             F = r.force[-1]
             self.lbl_res.config(text=f"開口 {r.opening[-1]:.1f} mm\n夾持力 {F:.3f} N（{F / GF:.0f} gf）")
             warn = []
-            if yld and np.nanmax(r.band_stress) > yld:
+            if yld and np.any(np.isfinite(r.band_stress)) and np.nanmax(r.band_stress) > yld:
                 k = int(np.argmax(r.band_stress > yld))
                 warn.append(f"開口 {r.opening[k]:.1f} mm 起應力超過降伏（{np.nanmax(r.band_stress):.0f} > "
                             f"{yld:g} MPa）：實際夾持力會比較低")
@@ -653,6 +1048,28 @@ class App:
         x = self.smap.deform(self.result.shapes[k][0], self.result.band_rot[k])
         return mirror(x, tri)
 
+    def _deformed_cup(self, k):
+        """第 k 步的耳罩外觀（完整、模型座標；耳罩剛體運動）；沒有則 None。"""
+        if not self._is_chain_case() or self.case.get("cup_surface") is None or self.result is None:
+            return None
+        xyz, tri = self.case["cup_surface"]
+        r = self.result
+        x = self.case["cup_res"].transform(xyz, r.shapes[k][2][1][:2], r.hinge_rot[k])
+        return mirror(x, tri)
+
+    def _parts(self, k):
+        """3D／STL 用：[(xyz, tri, 顏色)]（頭帶、耳罩）與原形狀；沒有頭帶外表面時 None。"""
+        band = self._deformed_surface(k)
+        if band is None:
+            return None, None
+        parts = [(*band, (0.15, 0.35, 0.55))]
+        orig = [mirror(*self.case["surface"])]
+        cup = self._deformed_cup(k)
+        if cup is not None:
+            parts.append((*cup, (0.75, 0.45, 0.15)))
+            orig.append(mirror(*self.case["cup_surface"]))
+        return parts, orig
+
     def draw_result(self):
         self.fig2.clear()                                  # 整張重建（副座標軸 gf 不會累積）
         gs = self.fig2.add_gridspec(1, 2, width_ratios=[1, 1.25])
@@ -665,7 +1082,8 @@ class App:
         if r is not None:
             af.plot(r.opening, r.force, "o-", ms=3, color="k", label="目前")
             af.plot([r.opening[k]], [r.force[k]], "o", ms=9, mfc="none", mec="red", mew=2)
-        af.set_xlabel("開口（左右轉軸距離）[mm]")
+        chain = self._is_chain_case()
+        af.set_xlabel("頭寬（耳墊壓縮後）[mm]" if chain else "開口（左右轉軸距離）[mm]")
         af.set_ylabel("單側夾持力 [N]")
         af.grid(alpha=0.3)
         if r is not None or self.compare:
@@ -691,7 +1109,9 @@ class App:
                         as_.plot(sgn * arm[:, 0], arm[:, 1], color=col, lw=lw * 0.6, ls="--")
                         pts.append(np.column_stack([sgn * band[:, 0], band[:, 1]]))
                 as_.set_title(f"灰：原形狀　藍：開口 {r.opening[k]:.1f} mm（虛線 = 剛性臂）", fontsize=8)
-            for kk, col in ((0, "0.4"), (k, "C3")):       # 轉軸
+            if chain:
+                pts += self._draw_cup(as_, r, k)
+            for kk, col in ((0, "0.4"), (k, "C3")):       # 轉軸（鎖定時為耳墊點）
                 h = r.shapes[kk][2][1]
                 as_.plot([h[0], -h[0]], [h[1]] * 2, "o", color=col, ms=5)
                 pts.append(np.array([[h[0], h[1]], [-h[0], h[1]]]))
@@ -700,8 +1120,12 @@ class App:
             pad = 0.05 * (hi - lo).max()
             as_.set_xlim(lo[0] - pad, hi[0] + pad)
             as_.set_ylim(lo[1] - pad, hi[1] + pad)
-            self.lbl_step.config(text=f"撐開/側 {r.spread[k]:.1f} mm、開口 {r.opening[k]:.1f} mm、"
-                                      f"{r.force[k]:.3f} N")
+            if chain:
+                self.lbl_step.config(text=f"頭寬 {r.width[k]:.1f} mm、{r.force[k]:.3f} N"
+                                          f"（{r.force[k] / GF:.0f} gf）、Hc {r.hc[k]:.1f} mm")
+            else:
+                self.lbl_step.config(text=f"撐開/側 {r.spread[k]:.1f} mm、開口 {r.opening[k]:.1f} mm、"
+                                          f"{r.force[k]:.3f} N")
         as_.set_aspect("equal", adjustable="box")
         as_.grid(alpha=0.3)
         as_.set_xlabel("X [mm]")
@@ -709,11 +1133,39 @@ class App:
         self.fig2.tight_layout()
         self.canvas2.draw_idle()
 
+    def _draw_cup(self, ax, r, k):
+        """耳罩（外觀或 28-29-30 三點）與頭（耳墊壓縮後的位置，綠色虛線）；回傳範圍用的點。"""
+        pts = []
+        cup = self._deformed_cup(k)
+        if cup is not None:
+            x0, tri = mirror(*self.case["cup_surface"])
+            ax.add_collection(PolyCollection(x0[tri][:, :, :2], facecolor="0.9", edgecolor="none",
+                                             zorder=0))
+            ax.add_collection(PolyCollection(cup[0][tri][:, :, :2], facecolor="C1", edgecolor="none",
+                                             alpha=0.55))
+            pts += [x0[:, :2], cup[0][:, :2]]
+        for kk, col, lw in ((0, "0.6", 1.0), (k, "C1", 1.8)):
+            c = r.cup[kk]
+            for sgn in (1, -1):
+                ax.plot(sgn * c[[0, 1, 2, 0], 0], c[[0, 1, 2, 0], 1], color=col, lw=lw)
+            pts.append(c[:, :2])
+        xw = r.width[k] / 2
+        yp = r.cup[k][1, 1]
+        span = max(30.0, 1.2 * np.ptp(r.cup[k][:, 1]))
+        for sgn in (1, -1):
+            ax.plot([sgn * xw] * 2, [yp - span, yp + span], "--", color="C2", lw=1.2)
+        ax.set_title(f"藍：頭帶　橘：耳罩　灰：原形\n綠虛線：頭（寬 {r.width[k]:.1f}）", fontsize=7)
+        return pts
+
     # ------------------------------------------------------------------
     def add_compare(self):
         if self.result is None:
             return
-        name = f"{self.case['path'].parent.name}  E={self.v2['E'].get()}"
+        if self._is_chain_case():
+            name = (f"{self.case['path'].parent.name}  E×{self.v2['E'].get()} "
+                    f"{'鎖定' if self.case['cup_res'].locked else '可轉'}")
+        else:
+            name = f"{self.case['path'].parent.name}  E={self.v2['E'].get()}"
         self.compare.append((name, self.result.opening.copy(), self.result.force.copy()))
         self.lst_cmp.insert("end", name)
         self.draw_result()
@@ -739,8 +1191,8 @@ class App:
 
     def export_stl(self):
         k = self.k_var.get()
-        surf = self._deformed_surface(k)
-        if surf is None:
+        parts, _ = self._parts(k)
+        if parts is None:
             messagebox.showinfo(APP_NAME, "需要先計算，且案例要有實體外表面（由 STEP 建立的案例）")
             return
         p = filedialog.asksaveasfilename(title="匯出變形後的 STL", defaultextension=".stl",
@@ -749,24 +1201,97 @@ class App:
                                          filetypes=[("STL", "*.stl")])
         if not p:
             return
-        xyz = self.case["frame"].to_cad(surf[0])        # 換回 CAD 座標（鏡射後兩邊對稱於 x0）
-        write_stl(p, xyz, surf[1])
+        xyz, tri, n = [], [], 0
+        for x, t, _ in parts:                            # 頭帶 + 耳罩合成一個 STL
+            xyz.append(x)
+            tri.append(t + n)
+            n += len(x)
+        xyz = self.case["frame"].to_cad(np.vstack(xyz))  # 換回 CAD 座標（鏡射後兩邊對稱於 x0）
+        write_stl(p, xyz, np.vstack(tri))
         self.log(f"已匯出 {p}（CAD 座標、完整頭戴、開口 {self.result.opening[k]:.1f} mm）")
 
     def show_3d(self):
         k = self.k_var.get()
-        surf = self._deformed_surface(k)
-        if surf is None:
+        parts, orig = self._parts(k)
+        if parts is None:
             messagebox.showinfo(APP_NAME, "需要先計算，且案例要有實體外表面（由 STEP 建立的案例）")
             return
-        View3D(self.root, surf, mirror(*self.case["surface"]),
-               f"開口 {self.result.opening[k]:.1f} mm、夾持力 {self.result.force[k]:.3f} N")
+        what = "頭寬" if self._is_chain_case() else "開口"
+        View3D(self.root, parts, orig,
+               f"{what} {self.result.opening[k]:.1f} mm、夾持力 {self.result.force[k]:.3f} N")
+
+
+class ElemEDialog:
+    """逐元素 E（同 Excel 的 E 列）：選取元素（Shift / Ctrl 多選）→ 輸入 E → 套用到選取。"""
+
+    def __init__(self, root, sec, E, E_default, on_ok):
+        top = self.top = tk.Toplevel(root)
+        top.title("逐元素 E（元素 i：點 i → i+1）")
+        top.transient(root)
+        self.E = np.array(E, float)
+        self.E_default = E_default
+        f = ttk.Frame(top, padding=6)
+        f.pack(fill="both", expand=True)
+        cols = (("i", "元素", 50), ("pts", "點", 70), ("A", "A [mm²]", 80), ("I", "I [mm⁴]", 90),
+                ("E", "E [MPa]", 80))
+        tree = self.tree = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=18,
+                                        selectmode="extended")
+        for c, t, w in cols:
+            tree.heading(c, text=t)
+            tree.column(c, width=w, anchor="center")
+        sb = ttk.Scrollbar(f, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        for i in range(sec.n_flex):
+            tree.insert("", "end", iid=str(i), values=(i + 1, f"{i + 1}→{i + 2}", f"{sec.A[i]:.2f}",
+                                                       f"{sec.I[i]:.1f}", f"{self.E[i]:g}"))
+        g = ttk.Frame(f)
+        g.grid(row=1, column=0, columnspan=2, sticky="we", pady=4)
+        self.var = tk.StringVar(value=f"{E_default:g}")
+        ttk.Label(g, text="E").pack(side="left")
+        ttk.Entry(g, textvariable=self.var, width=10).pack(side="left", padx=3)
+        ttk.Button(g, text="套用到選取", command=self.apply).pack(side="left", padx=3)
+        ttk.Button(g, text="全部 = 材料 E", command=self.reset).pack(side="left", padx=3)
+        h = ttk.Frame(f)
+        h.grid(row=2, column=0, columnspan=2, sticky="e")
+        ttk.Button(h, text="確定", command=lambda: (on_ok(self.E), top.destroy())).pack(side="left", padx=3)
+        ttk.Button(h, text="取消", command=top.destroy).pack(side="left")
+        ttk.Label(f, text="例：頭帶 ABS 2200、PC/ABS 2400、PA+GF 4750、鋼 193000（MPa）",
+                  foreground="gray").grid(row=3, column=0, columnspan=2, sticky="w")
+        f.rowconfigure(0, weight=1)
+        f.columnconfigure(0, weight=1)
+
+    def _show(self):
+        for i, e in enumerate(self.E):
+            self.tree.set(str(i), "E", f"{e:g}")
+
+    def apply(self):
+        try:
+            v = float(self.var.get())
+            if v <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror(APP_NAME, "E 必須是正數", parent=self.top)
+            return
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo(APP_NAME, "請先選取元素（可按住 Shift 連選）", parent=self.top)
+            return
+        for iid in sel:
+            self.E[int(iid)] = v
+        self._show()
+
+    def reset(self):
+        self.E[:] = self.E_default
+        self._show()
 
 
 class View3D:
     """3D 實體（matplotlib）：模型 X → 圖 x、Z（前後）→ 圖 y、Y（上）→ 圖 z。滑鼠拖曳可旋轉。"""
 
-    def __init__(self, root, surf, orig, title):
+    def __init__(self, root, parts, orig, title):
+        """parts：[(xyz, tri, (r, g, b))]；orig：[(xyz, tri)] 原形狀（淡灰）。"""
         from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
         top = tk.Toplevel(root)
@@ -788,15 +1313,21 @@ class View3D:
 
         def draw():
             ax.clear()
-            v, li = faces(*surf)
-            col = np.column_stack([0.15 + 0.5 * li, 0.35 + 0.5 * li, 0.55 + 0.45 * li, np.ones_like(li)])
-            ax.add_collection3d(Poly3DCollection(v, facecolors=np.clip(col, 0, 1), edgecolors="none"))
-            allv = v.reshape(-1, 3)
-            if show_orig.get():
-                vo, _ = faces(*orig)
-                ax.add_collection3d(Poly3DCollection(vo, facecolors=(0.6, 0.6, 0.6, 0.12),
+            allv = []
+            for xyz, tri, rgb in parts:
+                v, li = faces(xyz, tri)
+                col = np.column_stack([rgb[0] + 0.5 * li, rgb[1] + 0.5 * li, rgb[2] + 0.45 * li,
+                                       np.ones_like(li)])
+                ax.add_collection3d(Poly3DCollection(v, facecolors=np.clip(col, 0, 1),
                                                      edgecolors="none"))
-                allv = np.vstack([allv, vo.reshape(-1, 3)])
+                allv.append(v.reshape(-1, 3))
+            if show_orig.get():
+                for xyz, tri in orig:
+                    vo, _ = faces(xyz, tri)
+                    ax.add_collection3d(Poly3DCollection(vo, facecolors=(0.6, 0.6, 0.6, 0.12),
+                                                         edgecolors="none"))
+                    allv.append(vo.reshape(-1, 3))
+            allv = np.vstack(allv)
             lo, hi = allv.min(0), allv.max(0)
             ax.set_xlim(lo[0], hi[0])
             ax.set_ylim(lo[1], hi[1])

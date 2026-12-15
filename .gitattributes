@@ -1,2 +1,3 @@
 *.bat -text
 GUI_README.txt -text
+examples/data/hdt863/* -text
