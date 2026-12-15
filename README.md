@@ -1,2 +1,60 @@
 # 3D_FEM
 3 Dimension FEM for headband (headphone)
+
+從原本的 2D MATLAB 有限元素程式（`legacy_2d/`）延伸而來的 3D Python 版本，用來分析耳機頭梁的夾持力與應力。
+
+## 兩種模型
+
+| | 梁模型（3D 構架元素） | 實體模型（Tet10） |
+|---|---|---|
+| 從 CAD 取得 | 中心線點 + 寬、厚 → CSV | STEP → gmsh 自動網格 |
+| 速度 | < 1 秒 | 數十秒 |
+| 用途 | 設計迭代：夾持力、整體應力 | 最後驗證：局部應力集中 |
+
+理想化半圓頭戴（R = 80、寬 20、厚 3 mm、每側撐開 8 mm）三種方法比較：
+
+| 方法 | 夾持力 (N) | 與解析解差 |
+|---|---|---|
+| 解析解（Castigliano） | 2.2381 | — |
+| 梁模型，80 元素 | 2.2386 | 0.02% |
+| Tet10 實體，7.4 萬自由度 | 2.2534 | 0.68% |
+
+## 快速開始
+
+```bash
+pip install -r requirements.txt
+pytest                                         # 19 個驗證測試
+python examples/01_headband_beam.py            # 梁模型（讀 examples/data/headband_centerline.csv）
+python examples/02_headband_solid_vs_beam.py   # 解析解 vs 梁 vs Tet10 實體
+```
+
+輸出在 `examples/output/`（`.png` 圖檔、`.vtu` 可用 ParaView 開啟）。
+
+## 文件
+
+- [docs/頭戴建模建議.md](docs/頭戴建模建議.md)：選哪種元素、如何從 CAD 簡化、邊界條件、目前限制
+- [docs/程式邏輯說明.md](docs/程式邏輯說明.md)：每個模組在做什麼、和 MATLAB 版的對照、驗證項目
+- [docs/3D擴展規劃.md](docs/3D擴展規劃.md)：最初的 2D → 3D 規劃與原始程式問題清單
+
+## 目錄
+
+```
+fem3d/
+  core.py            Model：自由度編號、EFT、組裝、邊界條件、求解
+  elements/
+    truss3d.py       3D 桁架
+    frame3d.py       3D 構架（梁）← 頭戴梁模型
+    solid.py         Tet4 / Tet10 / Hex8 ← 頭戴實體模型
+  materials.py       3D 彈性矩陣、von Mises
+  sections.py        矩形斷面性質
+  headband.py        中心線 → 梁模型、耳罩撐開邊界條件、解析解
+  gmsh_io.py         STEP → 四面體網格
+  mesh.py            長方體網格（驗證用）
+  post.py            畫圖、輸出 .vtu
+examples/            範例
+tests/               驗證測試
+legacy_2d/           原始 2D MATLAB 程式（Big5 已轉 UTF-8）
+docs/                文件
+```
+
+單位：mm、N、MPa。座標：x 左右、y 前後、z 上下。

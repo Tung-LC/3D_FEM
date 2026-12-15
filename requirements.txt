@@ -1,0 +1,6 @@
+numpy
+scipy
+matplotlib
+meshio
+gmsh      # 只有從 CAD/STEP 建網格時需要
+pytest

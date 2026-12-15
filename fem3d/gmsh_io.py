@@ -1,0 +1,96 @@
+"""用 gmsh 把 CAD（STEP）或程式產生的幾何切成四面體網格。
+
+需要：pip install gmsh
+（Linux 無桌面環境時可能還需要 libglu1-mesa 等系統套件）
+
+網格回傳格式：
+    nodes : (N, 3) 座標，節點編號 0..N-1
+    conn  : (ne, 4 或 10) 四面體連接，節點順序與 fem3d.elements.solid 相同
+    surfaces : {gmsh 曲面編號: 該曲面上的節點編號陣列}
+               用來指定邊界條件（例如「耳罩安裝面」）。曲面編號可以在
+               gmsh 圖形介面中打開 STEP 檔，用 Tools → Visibility 查詢。
+"""
+import numpy as np
+
+_TET_TYPE = {1: 4, 2: 11}     # gmsh 元素型別：4 = Tet4, 11 = Tet10
+
+
+def _extract(order):
+    import gmsh
+
+    tags, coords, _ = gmsh.model.mesh.getNodes()
+    tags = tags.astype(int)
+    nodes = coords.reshape(-1, 3)
+    index = np.full(tags.max() + 1, -1, dtype=int)
+    index[tags] = np.arange(len(tags))
+
+    nen = 4 if order == 1 else 10
+    _, node_tags = gmsh.model.mesh.getElementsByType(_TET_TYPE[order])
+    conn = index[node_tags.astype(int)].reshape(-1, nen)
+
+    surfaces = {}
+    for dim, tag in gmsh.model.getEntities(2):
+        stags, _, _ = gmsh.model.mesh.getNodes(dim, tag, includeBoundary=True)
+        surfaces[tag] = np.unique(index[stags.astype(int)])
+
+    # 只保留有被四面體用到的節點（去掉幾何建構時多出的點）
+    used = np.unique(conn)
+    remap = np.full(len(nodes), -1, dtype=int)
+    remap[used] = np.arange(len(used))
+    surfaces = {k: remap[v][remap[v] >= 0] for k, v in surfaces.items()}
+    return nodes[used], remap[conn], surfaces
+
+
+def _mesh(size, order):
+    import gmsh
+
+    gmsh.option.setNumber("Mesh.MeshSizeMax", size)
+    gmsh.option.setNumber("Mesh.MeshSizeMin", size * 0.3)
+    gmsh.model.mesh.generate(3)
+    if order == 2:
+        gmsh.model.mesh.setOrder(2)
+    return _extract(order)
+
+
+def mesh_step(path, size, order=2, verbose=False):
+    """讀取 STEP 檔並產生四面體網格。
+
+    size  : 目標網格尺寸（和 CAD 同單位，建議 ≤ 厚度的一半）
+    order : 1 = Tet4，2 = Tet10（建議）
+    """
+    import gmsh
+
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", int(verbose))
+        gmsh.model.add("cad")
+        gmsh.model.occ.importShapes(str(path))
+        gmsh.model.occ.synchronize()
+        return _mesh(size, order)
+    finally:
+        gmsh.finalize()
+
+
+def headband_solid(R, b, h, size, order=2, half=True, verbose=False):
+    """理想化的頭戴實體：半徑 R（中心線）、寬 b（y 方向）、厚 h 的半圓環。
+
+    half=True 只做右半邊（x ≥ 0），在 x = 0 用對稱邊界條件，網格量減半。
+    用來和梁模型、解析解比較；實際分析請改用 mesh_step() 讀 CAD。
+    """
+    import gmsh
+
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", int(verbose))
+        gmsh.model.add("headband")
+        occ = gmsh.model.occ
+        outer = occ.addCylinder(0, -b / 2, 0, 0, b, 0, R + h / 2)
+        inner = occ.addCylinder(0, -b / 2, 0, 0, b, 0, R - h / 2)
+        ring, _ = occ.cut([(3, outer)], [(3, inner)])
+        x0 = 0.0 if half else -(R + h)
+        box = occ.addBox(x0, -b, 0, (R + h) - x0, 2 * b, R + h)
+        occ.intersect(ring, [(3, box)])
+        occ.synchronize()
+        return _mesh(size, order)
+    finally:
+        gmsh.finalize()
